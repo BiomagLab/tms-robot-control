@@ -16,7 +16,6 @@ from robot.control.robot_control import RobotControl, RobotObjective
 
 class RemoteControl:
     TRACKER_POSES_TOPIC = const.PUB_MESSAGES[const.FUNCTION_UPDATE_TRACKER_POSES]
-    MAX_MESSAGES_PER_CYCLE = 32
 
     def __init__(self, remote_host, robot_id=0):
         # shortcut: lossless messages can still queue; add sender backpressure if they outpace control.
@@ -87,8 +86,7 @@ class RemoteControl:
         res = []
         visibilities = None
         with self.__lock:
-            # Leave time for robot.update even when messages arrive faster than we consume them.
-            for _ in range(min(self.MAX_MESSAGES_PER_CYCLE, len(self.__buffer))):
+            for _ in range(len(self.__buffer)):
                 msg, received_at = self.__buffer[0]
                 if msg["topic"] == self.TRACKER_POSES_TOPIC:
                     current_visibilities = msg["data"].get("visibilities")
@@ -98,7 +96,7 @@ class RemoteControl:
                     visibilities = current_visibilities
                     self.last_nav_update_time = received_at
                 self.__buffer.popleft()
-                res.append(msg)
+                res.append((msg, received_at))
         return res
 
     def get_time_since_last_update(self):
@@ -335,8 +333,12 @@ def main(connection=None):
     previous_success = False
     while True:
         if connection_type == "server":
-            for msg in remote_control.get_buffer():
-                message_handlers[msg["topic"]](msg["data"])
+            for msg, received_at in remote_control.get_buffer():
+                handler = message_handlers[msg["topic"]]
+                if msg["topic"] == const.PUB_MESSAGES[const.FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET]:
+                    handler(msg["data"], received_at=received_at)
+                else:
+                    handler(msg["data"])
 
         if robot_control.robot:
             success = robot_control.update()

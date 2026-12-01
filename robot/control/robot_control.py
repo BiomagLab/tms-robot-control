@@ -72,6 +72,7 @@ class RobotControl:
 
         self.displacement_to_target = 6 * [0]
         self.displacement_to_target_history = []
+        self._stuck_displacement = False
         self.last_displacement_print_time = time.time()
 
         self.feedback_pressure_sensor = None
@@ -98,6 +99,8 @@ class RobotControl:
         self.coord_coil_matrix_list = np.zeros((4, 4))[np.newaxis]
 
         self.last_displacement_update_time = None
+        self._displacement_feedback = None
+        self._last_processed_displacement = None
         self.last_tuning_time = None
 
         self.objective = RobotObjective.NONE
@@ -177,6 +180,7 @@ class RobotControl:
             print("ERROR: Attempting to set target, but robot not initialized.")
             return
 
+        self._reset_displacement_feedback()
         self.target_set = True
 
         target = data["target"]
@@ -230,6 +234,7 @@ class RobotControl:
         print("Target set" if not is_refinement_update else "Target updated")
 
     def on_unset_target(self, data):
+        self._reset_displacement_feedback()
         self.target_set = False
         self._reset_force_sensor_calibration()
 
@@ -252,6 +257,7 @@ class RobotControl:
             )
 
     def on_set_coil_index(self, data):
+        self._reset_displacement_feedback()
         self.coil_index = data["coil_idx"]
 
     def on_create_point(self, data):
@@ -358,6 +364,7 @@ class RobotControl:
 
     def on_set_objective(self, data):
         objective = data["objective"]
+        self._reset_displacement_feedback()
         self.objective = RobotObjective(objective)
 
         print("")
@@ -424,23 +431,94 @@ class RobotControl:
         return list(translation) + list(angles_as_deg)
 
     def check_displacement_validity_and_stuck(self, displacement):    
-        self.last_displacement_update_time = time.time()
-
         self.displacement_to_target_history.append(displacement.copy())
         if len(self.displacement_to_target_history) >= 20:
             if all(
                 x == self.displacement_to_target_history[0]
                 for x in self.displacement_to_target_history
             ):
-                self.stop_robot()
-                self.objective = RobotObjective.NONE
-                self.send_objective_to_neuronavigation()
-                self._set_pressure_pid_active(False)
-                print(
-                    "ERROR: Same coordinates from Neuronavigator. Please check if the tracker device is connected."
-                )
+                # Retry failed stops, but do not resend a successful stop for every frozen sample.
+                if not self._stuck_displacement or self.objective != RobotObjective.NONE:
+                    self._stuck_displacement = self.stop_robot()
+                    self.objective = RobotObjective.NONE
+                    self.send_objective_to_neuronavigation()
+                    self._set_pressure_pid_active(False)
+                    print(
+                        "ERROR: Same coordinates from Neuronavigator. Please check if the tracker device is connected."
+                    )
+            else:
+                self._stuck_displacement = False
             del self.displacement_to_target_history[0]
-        
+
+    def _reset_displacement_feedback(self):
+        self._displacement_feedback = None
+        self._last_processed_displacement = None
+        self.displacement_to_target = None
+        self.last_displacement_update_time = None
+
+    def on_update_displacement_to_target(self, data, received_at=None):
+        # For the displacement received from the neuronavigation, the following holds:
+        #
+        # - It is a vector from the current robot pose to the target pose.
+        # - It is represented as the vector (Dx, Dy, Dz, Da, Db, Dc) in the coordinate system of the tool center point (TCP), where
+        #   Dx, Dy, and Dz are the differences along x-, y-, and z-axes, and Da, Db, Dc are the differences in Euler angles between the
+        #   current pose and the target pose.
+        # - The Euler angles are applied in the order of rx, ry, rz, i.e., the rotation around x-axis is performed first, followed by
+        #   rotation around y-axis, and finally rotation around z-axis.
+        # - The rotations are applied in this order in a rotating frame ('rxyz'), not a static frame.
+        # - Contrary to the common convention and the convention used elsewhere in the code, the rotation is applied _before_ translation.
+        displacement = data["displacement"].copy()
+
+        # XXX: The handedness of the coordinate system used by neuronavigation is different from the one used by the robot,
+        #   hence the sign reversal below.
+        #
+        # The exact axes (x- and rx-axes) that are reversed are determined using the observations below:
+        #
+        # Starting from the target (i.e., displacement = [0, 0, 0, 0, 0, 0]), move the robot in the positive x-direction by 10 mm.
+        # The displacement is a vector from the current robot position to the target position, so the displacement should
+        # become [-10, 0, 0, 0, 0, 0]. However, the displacement received from neuronavigation is [10, 0, 0, 0, 0, 0].
+        # The same applies for rx-axis (but not for the other axes) - hence the sign reversal for x- and rx-axes.
+        #
+        displacement[0] = -displacement[0]
+        displacement[3] = -displacement[3]
+
+        received_at = time.monotonic() if received_at is None else received_at
+        if self.config["verbose"] and self.last_displacement_update_time is not None:
+            print(
+                "Displacement received: {} (time since last: {:.2f} s)".format(
+                    ", ".join("{:.2f}".format(x) for x in displacement),
+                    received_at - self.last_displacement_update_time,
+                )
+            )
+
+        self._displacement_feedback = (displacement, received_at)
+        self.last_displacement_update_time = received_at
+        # Every sample still participates in the repeated-coordinate safety check.
+        self.check_displacement_validity_and_stuck(displacement)
+
+    def update_displacement_to_target(self):
+        feedback = self._displacement_feedback
+        if feedback is None or feedback is self._last_processed_displacement:
+            return
+        self._last_processed_displacement = feedback
+        displacement, received_at = feedback
+        if time.monotonic() - received_at > 0.3:
+            self.displacement_to_target = None
+            return
+
+        # Transform and run the PID once per control cycle using the latest sample.
+        translation, angles_as_deg = self.on_coil_to_robot_alignment(displacement)
+        if self.config.get("movement_algorithm") == "directly_PID":
+            pressure_feedback = (
+                self.get_pressure_sensor_values() if self.pressure_pid_active else None
+            )
+            self.pid_group.update_translation(translation, pressure_feedback)
+            self.pid_group.update_rotation(angles_as_deg)
+            self.z_offset = translation[2]
+            translation, angles_as_deg = self.pid_group.get_outputs()
+
+        self.displacement_to_target = list(translation) + list(angles_as_deg)
+
         # === STUCK DETECTION LOGIC ===
         if self.objective == RobotObjective.TRACK_TARGET:
             # Compute displacement magnitude
@@ -466,57 +544,6 @@ class RobotControl:
                     #self.objective = RobotObjective.NONE
                     #self.send_objective_to_neuronavigation()
                     # print("ERROR: Robot seems stuck — displacement is not changing over time.")
-
-    def on_update_displacement_to_target(self, data):
-        # For the displacement received from the neuronavigation, the following holds:
-        #
-        # - It is a vector from the current robot pose to the target pose.
-        # - It is represented as the vector (Dx, Dy, Dz, Da, Db, Dc) in the coordinate system of the tool center point (TCP), where
-        #   Dx, Dy, and Dz are the differences along x-, y-, and z-axes, and Da, Db, Dc are the differences in Euler angles between the
-        #   current pose and the target pose.
-        # - The Euler angles are applied in the order of rx, ry, rz, i.e., the rotation around x-axis is performed first, followed by
-        #   rotation around y-axis, and finally rotation around z-axis.
-        # - The rotations are applied in this order in a rotating frame ('rxyz'), not a static frame.
-        # - Contrary to the common convention and the convention used elsewhere in the code, the rotation is applied _before_ translation.
-        displacement = data["displacement"]
-
-        # XXX: The handedness of the coordinate system used by neuronavigation is different from the one used by the robot,
-        #   hence the sign reversal below.
-        #
-        # The exact axes (x- and rx-axes) that are reversed are determined using the observations below:
-        #
-        # Starting from the target (i.e., displacement = [0, 0, 0, 0, 0, 0]), move the robot in the positive x-direction by 10 mm.
-        # The displacement is a vector from the current robot position to the target position, so the displacement should
-        # become [-10, 0, 0, 0, 0, 0]. However, the displacement received from neuronavigation is [10, 0, 0, 0, 0, 0].
-        # The same applies for rx-axis (but not for the other axes) - hence the sign reversal for x- and rx-axes.
-        #
-        displacement[0] = -displacement[0]
-        displacement[3] = -displacement[3]
-
-        translation, angles_as_deg = self.on_coil_to_robot_alignment(displacement)
-        # Update PID controllers
-        if self.config.get("movement_algorithm") == "directly_PID":
-            pressure_feedback = (
-                self.feedback_pressure_sensor if self.pressure_pid_active else None
-            )
-            self.pid_group.update_translation(translation, pressure_feedback)
-            self.pid_group.update_rotation(angles_as_deg)
-            self.z_offset = translation[2]
-            translation, angles_as_deg = self.pid_group.get_outputs()
-
-        self.displacement_to_target = list(translation) + list(angles_as_deg)
-
-        if self.config["verbose"] and self.last_displacement_update_time is not None:
-            print(
-                "Displacement received: {} (time since last: {:.2f} s)".format(
-                    ", ".join(
-                        ["{:.2f}".format(x) for x in self.displacement_to_target]
-                    ),
-                    time.time() - self.last_displacement_update_time,
-                )
-            )
-
-        self.check_displacement_validity_and_stuck(displacement)
 
     def on_coil_at_target(self, data):
         self.target_reached = data["state"]
@@ -1079,8 +1106,8 @@ class RobotControl:
 
         # Ensure that the displacement to target has been updated recently.
         if self.last_displacement_update_time is None:
-            self.last_displacement_update_time = time.time()
-        if time.time() > self.last_displacement_update_time + 0.3:
+            self.last_displacement_update_time = time.monotonic()
+        if time.monotonic() > self.last_displacement_update_time + 0.3:
             print("Error: No displacement update received for 0.3 seconds")
             self.displacement_to_target = None
             return True, ""
@@ -1309,6 +1336,7 @@ class RobotControl:
         # Update the robot state.
         self.robot_state_controller.update()
 
+        self.update_displacement_to_target()
         self.update_state_variables()
 
         warning = None

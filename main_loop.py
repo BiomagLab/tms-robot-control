@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
+import asyncio
 import math
 import os
 import sys
 import time
 from collections import deque
 from dataclasses import dataclass
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 
 import numpy as np
 import socketio
@@ -54,8 +55,11 @@ class RemoteControl:
         self.__commands_ready = Event()
         self.__remote_host = remote_host
         self.robot_id = robot_id
-        self.__connected = False
-        self.__sio = socketio.Client()
+        self.__sio = socketio.AsyncClient(handle_sigint=False)
+        self.__loop = asyncio.new_event_loop()
+        self.__shutdown = asyncio.Event()
+        self.__send_lock = asyncio.Lock()
+        self.__thread = None
 
         self.__sio.on("connect", self.__on_connect)
         self.__sio.on("disconnect", self.__on_disconnect)
@@ -67,11 +71,9 @@ class RemoteControl:
 
     def __on_connect(self):
         print("Connected to {}".format(self.__remote_host))
-        self.__connected = True
 
     def __on_disconnect(self):
         print("Disconnected")
-        self.__connected = False
 
     def __on_message_receive(self, msg):
         if not isinstance(msg, dict) or msg.get("topic") not in const.PUB_MESSAGES:
@@ -227,20 +229,42 @@ class RemoteControl:
         return time.monotonic() - self.last_nav_update_time
 
     def connect(self):
-        self.__sio.connect(self.__remote_host)
+        self.__thread = Thread(target=self.__run_transport, name="navigation-io", daemon=True)
+        self.__thread.start()
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self.__sio.connect(self.__remote_host), self.__loop
+            ).result()
+        except BaseException:
+            self.close()
+            raise
 
-        while not self.__connected:
-            print("Connecting...")
-            time.sleep(1.0)
+    def __run_transport(self):
+        # All callbacks share one I/O thread instead of creating a thread per packet.
+        asyncio.set_event_loop(self.__loop)
+        with asyncio.Runner(loop_factory=lambda: self.__loop) as runner:
+            runner.run(self.__wait_for_shutdown())
+
+    async def __wait_for_shutdown(self):
+        await self.__shutdown.wait()
+        await self.__sio.shutdown()
+
+    def close(self):
+        if self.__thread is not None:
+            self.__loop.call_soon_threadsafe(self.__shutdown.set)
+            self.__thread.join()
+            self.__thread = None
 
     def send_message(self, topic, data=None):
-        if data is None:
-            data = {}
-        data["robot_id"] = self.robot_id
-        try:
-            self.__sio.emit("from_robot", {"topic": topic, "data": data})
-        except socketio.exceptions.BadNamespaceError as error:
-            print(f"Could not send '{topic}': {error}")
+        data = dict(data or {}, robot_id=self.robot_id)
+        asyncio.run_coroutine_threadsafe(self.__send_message(topic, data), self.__loop)
+
+    async def __send_message(self, topic, data):
+        async with self.__send_lock:
+            try:
+                await self.__sio.emit("from_robot", {"topic": topic, "data": data})
+            except Exception as error:
+                print(f"Could not send '{topic}': {error}")
 
 
 # Run the script like this: python main_loop.py [--robot-id ID] [host] [port].
@@ -455,60 +479,64 @@ def main(connection=None):
     }
 
     previous_success = False
-    while True:
-        if connection_type == "server":
-            robot_control.check_navigation_safety()
-            command = remote_control.peek_command()
-            if command is not None:
-                msg = command.message
-                rejection = remote_control.command_rejection(command)
-                if rejection:
-                    print(f"{rejection}: {msg['topic']}")
-                    robot_control.send_warning_to_neuronavigation(rejection)
-                    remote_control.complete_command(command)
+    try:
+        while True:
+            if connection_type == "server":
+                robot_control.check_navigation_safety()
+                command = remote_control.peek_command()
+                if command is not None:
+                    msg = command.message
+                    rejection = remote_control.command_rejection(command)
+                    if rejection:
+                        print(f"{rejection}: {msg['topic']}")
+                        robot_control.send_warning_to_neuronavigation(rejection)
+                        remote_control.complete_command(command)
+                        continue
+
+                    is_stop = msg["topic"] == remote_control.OBJECTIVE_TOPIC and msg["data"].get("objective") == RobotObjective.NONE.value
+                    if is_stop:
+                        success = robot_control.on_stop(msg["data"])
+                    else:
+                        robot_control.apply_navigation_state(command.state)
+                        result = message_handlers[msg["topic"]](msg["data"])
+                        if result is False:
+                            warning = f"Command failed: {msg['topic']}"
+                            print(warning)
+                            robot_control.send_warning_to_neuronavigation(warning)
+                        success = True
+
+                    if success:
+                        remote_control.complete_command(command)
+                    else:
+                        time.sleep(robot_config["sleep"])
                     continue
 
-                is_stop = msg["topic"] == remote_control.OBJECTIVE_TOPIC and msg["data"].get("objective") == RobotObjective.NONE.value
-                if is_stop:
-                    success = robot_control.on_stop(msg["data"])
-                else:
-                    robot_control.apply_navigation_state(command.state)
-                    result = message_handlers[msg["topic"]](msg["data"])
-                    if result is False:
-                        warning = f"Command failed: {msg['topic']}"
-                        print(warning)
-                        robot_control.send_warning_to_neuronavigation(warning)
-                    success = True
+            if robot_control.robot:
+                success = robot_control.update()
 
-                if success:
-                    remote_control.complete_command(command)
-                else:
-                    time.sleep(robot_config["sleep"])
-                continue
+                if previous_success != success:
+                    # Reset objective if robot update was not successful.
+                    robot_control.objective = RobotObjective.NONE
+                    robot_control.send_objective_to_neuronavigation()
 
-        if robot_control.robot:
-            success = robot_control.update()
+                    if connection_type == "ros":
+                        connection.update_robot_status(success)
 
-            if previous_success != success:
-                # Reset objective if robot update was not successful.
-                robot_control.objective = RobotObjective.NONE
-                robot_control.send_objective_to_neuronavigation()
+                    elif connection_type == "server":
+                        # Send robot status to tms_robot_control via remote control.
+                        topic = "Robot to Neuronavigation: Update robot status"
+                        data = {"robot_status": success}
+                        remote_control.send_message(topic, data)
 
-                if connection_type == "ros":
-                    connection.update_robot_status(success)
+                previous_success = success
 
-                elif connection_type == "server":
-                    # Send robot status to tms_robot_control via remote control.
-                    topic = "Robot to Neuronavigation: Update robot status"
-                    data = {"robot_status": success}
-                    remote_control.send_message(topic, data)
-
-            previous_success = success
-
+            if connection_type == "server":
+                remote_control.wait_for_commands(robot_config["sleep"])
+            else:
+                time.sleep(robot_config["sleep"])
+    finally:
         if connection_type == "server":
-            remote_control.wait_for_commands(robot_config["sleep"])
-        else:
-            time.sleep(robot_config["sleep"])
+            remote_control.close()
 
 
 if __name__ == "__main__":

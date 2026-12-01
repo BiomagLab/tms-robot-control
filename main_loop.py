@@ -2,6 +2,7 @@
 import os
 import sys
 import time
+from collections import deque
 from threading import Lock
 
 import numpy as np
@@ -14,8 +15,12 @@ from robot.control.robot_control import RobotControl, RobotObjective
 
 
 class RemoteControl:
+    TRACKER_POSES_TOPIC = const.PUB_MESSAGES[const.FUNCTION_UPDATE_TRACKER_POSES]
+    MAX_MESSAGES_PER_CYCLE = 32
+
     def __init__(self, remote_host, robot_id=0):
-        self.__buffer = []
+        # shortcut: lossless messages can still queue; add sender backpressure if they outpace control.
+        self.__buffer = deque()
         self.__remote_host = remote_host
         self.robot_id = robot_id
         self.__connected = False
@@ -27,7 +32,7 @@ class RemoteControl:
         self.__sio.on("restart_robot_main_loop", self.__on_restart_main_loop)
         self.__lock = Lock()
 
-        self.last_nav_update_time = time.time()  # Track last navigation update
+        self.last_nav_update_time = time.monotonic()
 
     def __on_connect(self):
         print("Connected to {}".format(self.__remote_host))
@@ -38,10 +43,33 @@ class RemoteControl:
         self.__connected = False
 
     def __on_message_receive(self, msg):
-        self.__lock.acquire()
-        self.__buffer.append(msg)
-        self.last_nav_update_time = time.time()  # Refresh on any incoming data
-        self.__lock.release()
+        if not isinstance(msg, dict) or msg.get("topic") not in const.PUB_MESSAGES:
+            return
+        data = msg.get("data")
+        if not isinstance(data, dict):
+            return
+        topic = msg["topic"]
+        robot_id = data.get("robot_id", 0)
+        if robot_id != self.robot_id and not (
+            topic in const.PUB_MESSAGES_WL and robot_id == -1
+        ):
+            return
+
+        received_at = time.monotonic()
+        with self.__lock:
+            previous = self.__buffer[-1][0] if self.__buffer else None
+            if (
+                topic == self.TRACKER_POSES_TOPIC
+                and data.get("visibilities") is not None
+                and previous is not None
+                and previous["topic"] == topic
+                and previous["data"].get("robot_id", 0) == robot_id
+                and previous["data"].get("visibilities") == data["visibilities"]
+            ):
+                # Only replace consecutive poses; commands and visibility changes are barriers.
+                self.__buffer[-1] = (msg, received_at)
+            else:
+                self.__buffer.append((msg, received_at))
 
     def __on_restart_main_loop(self):
         """Restarts the current program.
@@ -56,14 +84,25 @@ class RemoteControl:
         pass
 
     def get_buffer(self):
-        self.__lock.acquire()
-        res = self.__buffer.copy()
-        self.__buffer = []
-        self.__lock.release()
+        res = []
+        visibilities = None
+        with self.__lock:
+            # Leave time for robot.update even when messages arrive faster than we consume them.
+            for _ in range(min(self.MAX_MESSAGES_PER_CYCLE, len(self.__buffer))):
+                msg, received_at = self.__buffer[0]
+                if msg["topic"] == self.TRACKER_POSES_TOPIC:
+                    current_visibilities = msg["data"].get("visibilities")
+                    # Let robot.update observe a visibility change before consuming the next one.
+                    if visibilities is not None and current_visibilities != visibilities:
+                        break
+                    visibilities = current_visibilities
+                    self.last_nav_update_time = received_at
+                self.__buffer.popleft()
+                res.append(msg)
         return res
 
     def get_time_since_last_update(self):
-        return time.time() - self.last_nav_update_time
+        return time.monotonic() - self.last_nav_update_time
 
     def connect(self):
         self.__sio.connect(self.__remote_host)
@@ -269,54 +308,35 @@ def main(connection=None):
         )
         connection_type = "server"
 
+    message_handlers = {
+        const.PUB_MESSAGES[const.FUNCTION_CONNECT_TO_ROBOT]: robot_control.on_robot_connection,
+        const.PUB_MESSAGES[const.FUNCTION_SET_TARGET]: robot_control.on_set_target,
+        const.PUB_MESSAGES[const.FUNCTION_UNSET_TARGET]: robot_control.on_unset_target,
+        const.PUB_MESSAGES[const.FUNCTION_SET_TRACKER_FIDUCIALS]: robot_control.on_set_tracker_fiducials,
+        const.PUB_MESSAGES[const.FUNCTION_UPDATE_TRACKER_POSES]: robot_control.on_update_tracker_poses,
+        const.PUB_MESSAGES[const.FUNCTION_COLLECT_COORDINATES_TO_ROBOT_MATRIX]: robot_control.on_create_point,
+        const.PUB_MESSAGES[const.FUNCTION_RESET_ROBOT_MATRIX]: robot_control.on_reset_robot_matrix,
+        const.PUB_MESSAGES[const.FUNCTION_ROBOT_MATRIX_ESTIMATION]: robot_control.on_robot_matrix_estimation,
+        const.PUB_MESSAGES[const.FUNCTION_SET_ROBOT_TRANSFORMATION_MATRIX]: robot_control.on_set_robot_transformation_matrix,
+        const.PUB_MESSAGES[const.FUNCTION_COIL_AT_TARGET]: robot_control.on_coil_at_target,
+        const.PUB_MESSAGES[const.FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET]: robot_control.on_update_displacement_to_target,
+        const.PUB_MESSAGES[const.FUNCTION_SET_OBJECTIVE]: robot_control.on_set_objective,
+        const.PUB_MESSAGES[const.FUNCTION_SET_FREE_DRIVE]: robot_control.on_set_freedrive,
+        const.PUB_MESSAGES[const.FUNCTION_CHECK_CONNECTION]: robot_control.on_check_connection_robot,
+        const.PUB_MESSAGES[const.FUNCTION_SET_PRESSURE_SET_POINT]: robot_control.on_set_pressure_set_point,
+        const.PUB_MESSAGES[const.FUNCTION_UPDATE_CONFIG]: robot_control.set_config,
+        const.PUB_MESSAGES[const.FUNCTION_UPDATE_PID]: robot_control.update_pid_values,
+        const.PUB_MESSAGES[const.FUNCTION_REQUEST_CONFIG]: robot_control.send_config,
+        const.PUB_MESSAGES[const.FUNCTION_REQUEST_PID]: robot_control.send_pid_factors,
+        const.PUB_MESSAGES[const.FUNCTION_SET_COIL_INDEX]: robot_control.on_set_coil_index,
+        const.PUB_MESSAGES[const.FUNCTION_CLEAN_ERRORS]: robot_control.on_clean_errors,
+    }
+
     previous_success = False
     while True:
         if connection_type == "server":
-            buf = remote_control.get_buffer()
-            if len(buf) == 0:
-                pass
-
-            elif any(item in [d["topic"] for d in buf] for item in const.PUB_MESSAGES):
-                topic = [d["topic"] for d in buf]
-
-                for i in range(len(buf)):
-                    if topic[i] in const.PUB_MESSAGES:
-                        msg_data = buf[i]["data"]
-
-                        if isinstance(msg_data, dict):
-                            msg_robot_id = msg_data.get("robot_id", 0)
-                            if msg_robot_id != robot_id:
-                                if topic[i] in const.PUB_MESSAGES_WL and msg_robot_id == -1:
-                                    pass
-                                else:
-                                    continue
-                        else:
-                            continue
-
-                        get_function = {
-                            const.FUNCTION_CONNECT_TO_ROBOT: robot_control.on_robot_connection,
-                            const.FUNCTION_SET_TARGET: robot_control.on_set_target,
-                            const.FUNCTION_UNSET_TARGET: robot_control.on_unset_target,
-                            const.FUNCTION_SET_TRACKER_FIDUCIALS: robot_control.on_set_tracker_fiducials,
-                            const.FUNCTION_UPDATE_TRACKER_POSES: robot_control.on_update_tracker_poses,
-                            const.FUNCTION_COLLECT_COORDINATES_TO_ROBOT_MATRIX: robot_control.on_create_point,
-                            const.FUNCTION_RESET_ROBOT_MATRIX: robot_control.on_reset_robot_matrix,
-                            const.FUNCTION_ROBOT_MATRIX_ESTIMATION: robot_control.on_robot_matrix_estimation,
-                            const.FUNCTION_SET_ROBOT_TRANSFORMATION_MATRIX: robot_control.on_set_robot_transformation_matrix,
-                            const.FUNCTION_COIL_AT_TARGET: robot_control.on_coil_at_target,
-                            const.FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET: robot_control.on_update_displacement_to_target,
-                            const.FUNCTION_SET_OBJECTIVE: robot_control.on_set_objective,
-                            const.FUNCTION_SET_FREE_DRIVE: robot_control.on_set_freedrive,
-                            const.FUNCTION_CHECK_CONNECTION: robot_control.on_check_connection_robot,
-                            const.FUNCTION_SET_PRESSURE_SET_POINT: robot_control.on_set_pressure_set_point,
-                            const.FUNCTION_UPDATE_CONFIG: robot_control.set_config,
-                            const.FUNCTION_UPDATE_PID: robot_control.update_pid_values,
-                            const.FUNCTION_REQUEST_CONFIG: robot_control.send_config,
-                            const.FUNCTION_REQUEST_PID: robot_control.send_pid_factors,
-                            const.FUNCTION_SET_COIL_INDEX: robot_control.on_set_coil_index,
-                            const.FUNCTION_CLEAN_ERRORS: robot_control.on_clean_errors,
-                        }
-                        get_function[const.PUB_MESSAGES.index(topic[i])](msg_data)
+            for msg in remote_control.get_buffer():
+                message_handlers[msg["topic"]](msg["data"])
 
         if robot_control.robot:
             success = robot_control.update()

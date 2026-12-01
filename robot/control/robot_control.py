@@ -71,8 +71,9 @@ class RobotControl:
         self._prev_motion_sequence_state = None
 
         self.displacement_to_target = 6 * [0]
-        self.displacement_to_target_history = []
+        self._displacement_stall_monitor = coordinates.CoordinateStallMonitor()
         self._stuck_displacement = False
+        self._applied_navigation = {}
         self.last_displacement_print_time = time.time()
 
         self.feedback_pressure_sensor = None
@@ -137,6 +138,8 @@ class RobotControl:
     def _reset_force_sensor_calibration(self):
         if isinstance(self.force_sensor, BufferedForceTorqueSensor):
             self.force_sensor.clear_calibration()
+            # Stop/start commands can both execute between two control cycles.
+            self._prev_motion_sequence_state = RobotObjective.NONE
 
     def print_every(self, seconds, attr_name, *args):
         now = time.time()
@@ -149,11 +152,13 @@ class RobotControl:
         self.connect_to_robot(robot_ip)
 
     def on_set_freedrive(self, data):
+        if self.robot is None:
+            print("Cannot change freedrive: robot is not connected")
+            return False
         set = data["set"]
         if set is True:
-            self.robot.enable_free_drive()
-        else:
-            self.robot.disable_free_drive()
+            return self.robot.enable_free_drive()
+        return self.robot.disable_free_drive()
 
     def on_set_pressure_set_point(self, data):
         pressure = data["pressure"]
@@ -166,6 +171,7 @@ class RobotControl:
             self.pressure_sensor.buffer.clear()
 
     def on_set_tracker_fiducials(self, data):
+        self._reset_displacement_feedback()
         # TODO: This shouldn't call the constructor again but instead a separate reset method.
         self.process_tracker.__init__(robot_config=self.robot_config)
 
@@ -215,6 +221,7 @@ class RobotControl:
         if not is_refinement_update:
             # True new target => allow pressure-guided PID for this acquisition cycle.
             self._pressure_pid_done_for_current_target = False
+            self.target_reached = False
         else:
             print("Target updated (refinement), not restarting pressure-guided PID cycle.")
 
@@ -259,6 +266,8 @@ class RobotControl:
     def on_set_coil_index(self, data):
         self._reset_displacement_feedback()
         self.coil_index = data["coil_idx"]
+        # Reselect the coil even when the latest tracker packet has not changed.
+        self._applied_navigation.pop(const.PUB_MESSAGES[const.FUNCTION_UPDATE_TRACKER_POSES], None)
 
     def on_create_point(self, data):
         if self.create_calibration_point():
@@ -270,6 +279,7 @@ class RobotControl:
                 self.remote_control.send_message(topic, data)
 
     def on_reset_robot_matrix(self, data):
+        self._reset_displacement_feedback()
         self.robot_coord_matrix_list = np.zeros((4, 4))[np.newaxis]
         self.coord_coil_matrix_list = np.zeros((4, 4))[np.newaxis]
         self.tracker_coordinates = []
@@ -277,6 +287,7 @@ class RobotControl:
         self.matrix_tracker_to_robot = []
 
     def on_robot_matrix_estimation(self, data=None):
+        self._reset_displacement_feedback()
         try:
             affine_matrix_robot_to_tracker = robot_process.AffineTransformation(
                 np.array(self.tracker_coordinates), np.array(self.robot_coordinates)
@@ -320,6 +331,7 @@ class RobotControl:
             print("Try a new acquisition")
 
     def on_set_robot_transformation_matrix(self, data):
+        self._reset_displacement_feedback()
         X_est, Y_est, affine_matrix_tracker_to_robot = np.split(
             np.array(data["data"]).reshape(12, 4), 3, axis=0
         )
@@ -378,7 +390,8 @@ class RobotControl:
 
         # Reset state of the movement algorithm. This is done because we want to ensure that the movement algorithm starts from a
         # known, well-defined state when the objective changes.
-        self.movement_algorithm.reset_state()
+        if self.robot is not None:
+            self.movement_algorithm.reset_state()
         self._reset_force_sensor_calibration()
         if self.config.get("movement_algorithm") == "directly_PID":
             # Only enable pressure-guided PID during the acquisition cycle for a fresh
@@ -393,6 +406,42 @@ class RobotControl:
         # Send the objective back to neuronavigation. This is a form of acknowledgment; it is used to update the robot-related
         # buttons in neuronavigation to reflect the current state of the robot.
         self.send_objective_to_neuronavigation()
+
+    def on_stop(self, data):
+        success = self.stop_robot() if self.robot is not None else True
+        self.on_set_objective(data)
+        if data.get("reason"):
+            print(data["reason"])
+            self.send_warning_to_neuronavigation(data["reason"])
+        return success
+
+    def apply_navigation_state(self, state):
+        for topic, (msg, received_at) in state.items():
+            if received_at <= self._applied_navigation.get(topic, -1):
+                continue
+            if topic == const.PUB_MESSAGES[const.FUNCTION_UPDATE_TRACKER_POSES]:
+                self.on_update_tracker_poses(msg["data"])
+            elif topic == const.PUB_MESSAGES[const.FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET]:
+                self.on_update_displacement_to_target(
+                    msg["data"], received_at=received_at, check_stuck=False
+                )
+            elif topic == const.PUB_MESSAGES[const.FUNCTION_COIL_AT_TARGET]:
+                self.on_coil_at_target(msg["data"])
+            self._applied_navigation[topic] = received_at
+
+    def check_navigation_safety(self):
+        if self.remote_control is None:
+            return
+        losses = self.remote_control.take_visibility_losses()
+        if (
+            self.objective == RobotObjective.TRACK_TARGET
+            and self.config["stop_robot_if_head_not_visible"]
+            and (
+                1 in losses or self.coil_index in losses
+                or not self.tracker.head_visible or not self.tracker.coil_visible
+            )
+        ):
+            self.remote_control.request_stop("Head or coil visibility was lost")
 
     def compute_target_in_robot_space(self):
         # If the displacement to the target is not available, return early.
@@ -431,24 +480,18 @@ class RobotControl:
         return list(translation) + list(angles_as_deg)
 
     def check_displacement_validity_and_stuck(self, displacement):    
-        self.displacement_to_target_history.append(displacement.copy())
-        if len(self.displacement_to_target_history) >= 20:
-            if all(
-                x == self.displacement_to_target_history[0]
-                for x in self.displacement_to_target_history
-            ):
-                # Retry failed stops, but do not resend a successful stop for every frozen sample.
-                if not self._stuck_displacement or self.objective != RobotObjective.NONE:
-                    self._stuck_displacement = self.stop_robot()
-                    self.objective = RobotObjective.NONE
-                    self.send_objective_to_neuronavigation()
-                    self._set_pressure_pid_active(False)
-                    print(
-                        "ERROR: Same coordinates from Neuronavigator. Please check if the tracker device is connected."
-                    )
-            else:
-                self._stuck_displacement = False
-            del self.displacement_to_target_history[0]
+        if self._displacement_stall_monitor.update(displacement):
+            # Retry failed stops, but do not resend a successful stop for every frozen sample.
+            if not self._stuck_displacement or self.objective != RobotObjective.NONE:
+                self._stuck_displacement = self.stop_robot()
+                self.objective = RobotObjective.NONE
+                self.send_objective_to_neuronavigation()
+                self._set_pressure_pid_active(False)
+                print(
+                    "ERROR: Same coordinates from Neuronavigator. Please check if the tracker device is connected."
+                )
+        else:
+            self._stuck_displacement = False
 
     def _reset_displacement_feedback(self):
         self._displacement_feedback = None
@@ -456,7 +499,7 @@ class RobotControl:
         self.displacement_to_target = None
         self.last_displacement_update_time = None
 
-    def on_update_displacement_to_target(self, data, received_at=None):
+    def on_update_displacement_to_target(self, data, received_at=None, check_stuck=True):
         # For the displacement received from the neuronavigation, the following holds:
         #
         # - It is a vector from the current robot pose to the target pose.
@@ -493,8 +536,8 @@ class RobotControl:
 
         self._displacement_feedback = (displacement, received_at)
         self.last_displacement_update_time = received_at
-        # Every sample still participates in the repeated-coordinate safety check.
-        self.check_displacement_validity_and_stuck(displacement)
+        if check_stuck:
+            self.check_displacement_validity_and_stuck(displacement)
 
     def update_displacement_to_target(self):
         feedback = self._displacement_feedback
@@ -781,11 +824,13 @@ class RobotControl:
             )
             print("")
 
-            self.stop_robot()
-
-            self.objective = RobotObjective.NONE
-            self.send_objective_to_neuronavigation()
-            self._set_pressure_pid_active(False)
+            if self.remote_control is not None:
+                self.remote_control.request_stop("F12 stop requested")
+            else:
+                self.stop_robot()
+                self.objective = RobotObjective.NONE
+                self.send_objective_to_neuronavigation()
+                self._set_pressure_pid_active(False)
 
     def stop_robot(self):
         success = self.robot.stop_robot()
@@ -1242,9 +1287,6 @@ class RobotControl:
             self.tracker.head_pose
         )
 
-        if self.config["use_force_sensor"] and self.force_sensor is not None:
-            self.force_sensor.update_force_buffer()
-
         if self.tracker.m_tracker_to_robot is not None:
             head_pose_in_robot_space = self.tracker.transform_pose_to_robot_space(
                 head_pose_in_tracker_space_filtered
@@ -1322,6 +1364,8 @@ class RobotControl:
                 self.send_force_stability_to_neuronavigation(self.z_offset)
 
     def update(self):
+        if self.remote_control and self.remote_control.peek_command() is not None:
+            return True
         # Check if the robot is connected.
         if not self.robot.is_connected():
             print("Error: Robot is not connected")
@@ -1336,15 +1380,36 @@ class RobotControl:
         # Update the robot state.
         self.robot_state_controller.update()
 
-        self.update_displacement_to_target()
-        self.update_state_variables()
-
-        warning = None
-
+        if self.config["use_force_sensor"] and self.force_sensor is not None:
+            self.force_sensor.update_force_buffer()
         # Calibrate force baseline
         self._calibrate_force_sensor_before_motion()
+        if self.remote_control and self.remote_control.peek_command() is not None:
+            return True
         # Force sensor acts only as a safety feature: stop and move up if any axis exceeds threshold.
         safety_warning = self._handle_force_sensor_safety()
+
+        if self.remote_control:
+            state = self.remote_control.get_state()
+            if state is None:
+                return True
+            self.apply_navigation_state(state)
+            self.check_navigation_safety()
+            if self.objective == RobotObjective.TRACK_TARGET:
+                now = time.monotonic()
+                for topic, limit in (
+                    (const.PUB_MESSAGES[const.FUNCTION_UPDATE_TRACKER_POSES], const.MAX_NAVIGATION_UPDATE_GAP_SECONDS),
+                    (const.PUB_MESSAGES[const.FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET], 0.3),
+                ):
+                    if topic in state and now - state[topic][1] > limit:
+                        self.remote_control.request_stop("Navigation data is too old")
+                        return True
+
+        self.update_displacement_to_target()
+        self.update_state_variables()
+        if self.remote_control and self.remote_control.peek_command() is not None:
+            return True
+        warning = None
 
         if self.objective == RobotObjective.NONE:
             success = self.handle_objective_none()

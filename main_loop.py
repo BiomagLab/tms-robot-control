@@ -479,6 +479,8 @@ def main(connection=None):
     }
 
     previous_success = False
+    period = robot_config["sleep"]
+    next_cycle = time.monotonic()
     try:
         while True:
             if connection_type == "server":
@@ -508,8 +510,18 @@ def main(connection=None):
                     if success:
                         remote_control.complete_command(command)
                     else:
-                        time.sleep(robot_config["sleep"])
+                        time.sleep(period)
                     continue
+
+            remaining = next_cycle - time.monotonic()
+            if remaining > 0:
+                if connection_type == "server":
+                    remote_control.wait_for_commands(remaining)
+                else:
+                    time.sleep(remaining)
+                continue
+            # Run one fresh cycle even when several deadlines were missed.
+            next_cycle += (math.floor(-remaining / period) + 1) * period
 
             if robot_control.robot:
                 success = robot_control.update()
@@ -530,10 +542,6 @@ def main(connection=None):
 
                 previous_success = success
 
-            if connection_type == "server":
-                remote_control.wait_for_commands(robot_config["sleep"])
-            else:
-                time.sleep(robot_config["sleep"])
     finally:
         if connection_type == "server":
             remote_control.close()

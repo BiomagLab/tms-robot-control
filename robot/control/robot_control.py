@@ -1,5 +1,4 @@
 import time
-from collections import deque
 from enum import Enum
 
 import numpy as np
@@ -424,7 +423,7 @@ class RobotControl:
                 self.on_update_tracker_poses(msg["data"])
             elif topic == const.PUB_MESSAGES[const.FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET]:
                 self.on_update_displacement_to_target(
-                    msg["data"], received_at=received_at, check_stuck=False
+                    msg["data"], received_at=received_at
                 )
             elif topic == const.PUB_MESSAGES[const.FUNCTION_COIL_AT_TARGET]:
                 self.on_coil_at_target(msg["data"])
@@ -500,7 +499,7 @@ class RobotControl:
         self.displacement_to_target = None
         self.last_displacement_update_time = None
 
-    def on_update_displacement_to_target(self, data, received_at=None, check_stuck=True):
+    def on_update_displacement_to_target(self, data, received_at=None):
         # For the displacement received from the neuronavigation, the following holds:
         #
         # - It is a vector from the current robot pose to the target pose.
@@ -537,7 +536,7 @@ class RobotControl:
 
         self._displacement_feedback = (displacement, received_at)
         self.last_displacement_update_time = received_at
-        if check_stuck:
+        if self.remote_control is None:
             self.check_displacement_validity_and_stuck(displacement)
 
     def update_displacement_to_target(self):
@@ -562,32 +561,6 @@ class RobotControl:
             translation, angles_as_deg = self.pid_group.get_outputs()
 
         self.displacement_to_target = list(translation) + list(angles_as_deg)
-
-        # === STUCK DETECTION LOGIC ===
-        if self.objective == RobotObjective.TRACK_TARGET:
-            # Compute displacement magnitude
-            displacement_vector = np.array(self.displacement_to_target[:3])  # translation part only
-            displacement_magnitude = np.linalg.norm(displacement_vector)
-
-            # Track recent displacement magnitudes
-            if not hasattr(self, "displacement_magnitude_history"):
-                self.displacement_magnitude_history = deque(maxlen=20)
-
-            self.displacement_magnitude_history.append(displacement_magnitude)
-
-            if len(self.displacement_magnitude_history) >= self.displacement_magnitude_history.maxlen:
-                std_dev = np.std(self.displacement_magnitude_history)
-                avg_magnitude = np.mean(self.displacement_magnitude_history)
-
-                STUCK_STD_THRESHOLD = 0.1        # How little movement over time is considered "stuck"
-                MIN_MOVEMENT_THRESHOLD = 10.0     # Don’t trigger if displacement is already near target
-
-                if avg_magnitude > MIN_MOVEMENT_THRESHOLD and std_dev < STUCK_STD_THRESHOLD:
-                    print("[!] Displacement magnitude not changing.")
-                    #self.stop_robot()
-                    #self.objective = RobotObjective.NONE
-                    #self.send_objective_to_neuronavigation()
-                    # print("ERROR: Robot seems stuck — displacement is not changing over time.")
 
     def on_coil_at_target(self, data):
         self.target_reached = data["state"]
@@ -1398,13 +1371,15 @@ class RobotControl:
             self.check_navigation_safety()
             if self.objective == RobotObjective.TRACK_TARGET:
                 now = time.monotonic()
-                for topic, limit in (
-                    (const.PUB_MESSAGES[const.FUNCTION_UPDATE_TRACKER_POSES], const.MAX_NAVIGATION_UPDATE_GAP_SECONDS),
-                    (const.PUB_MESSAGES[const.FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET], 0.3),
+                if (
+                    self.remote_control.get_time_since_last_update() > const.MAX_NAVIGATION_UPDATE_GAP_SECONDS
+                    or (
+                        self.last_displacement_update_time is not None
+                        and now - self.last_displacement_update_time > 0.3
+                    )
                 ):
-                    if topic in state and now - state[topic][1] > limit:
-                        self.remote_control.request_stop("Navigation data is too old")
-                        return True
+                    self.remote_control.request_stop("Navigation data is too old")
+                    return True
 
         self.update_displacement_to_target()
         self.update_state_variables()
@@ -1416,13 +1391,7 @@ class RobotControl:
             success = self.handle_objective_none()
 
         elif self.objective == RobotObjective.TRACK_TARGET:
-            # Check update rate
-            if self.remote_control.get_time_since_last_update() > const.MAX_NAVIGATION_UPDATE_GAP_SECONDS:
-                warning = "Navigation updates too slow or stopped — stopping robot!"
-                print(warning)
-                success = self.handle_objective_none()
-            else:
-                success, warning = self.handle_objective_track_target()
+            success, warning = self.handle_objective_track_target()
 
         elif self.objective == RobotObjective.MOVE_AWAY_FROM_HEAD:
             success = self.handle_objective_move_away_from_head()

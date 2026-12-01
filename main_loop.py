@@ -26,21 +26,21 @@ class ControlCommand:
 
 
 class RemoteControl:
-    TRACKER_POSES_TOPIC = const.PUB_MESSAGES[const.FUNCTION_UPDATE_TRACKER_POSES]
-    DISPLACEMENT_TOPIC = const.PUB_MESSAGES[const.FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET]
-    COIL_AT_TARGET_TOPIC = const.PUB_MESSAGES[const.FUNCTION_COIL_AT_TARGET]
-    OBJECTIVE_TOPIC = const.PUB_MESSAGES[const.FUNCTION_SET_OBJECTIVE]
-    NAVIGATION_TOPICS = (TRACKER_POSES_TOPIC, DISPLACEMENT_TOPIC, COIL_AT_TARGET_TOPIC)
-    FEEDBACK_CONTEXT_TOPICS = tuple(const.PUB_MESSAGES[index] for index in (
-        const.FUNCTION_SET_TARGET,
-        const.FUNCTION_UNSET_TARGET,
-        const.FUNCTION_SET_OBJECTIVE,
-        const.FUNCTION_SET_COIL_INDEX,
-        const.FUNCTION_SET_TRACKER_FIDUCIALS,
-        const.FUNCTION_RESET_ROBOT_MATRIX,
-        const.FUNCTION_ROBOT_MATRIX_ESTIMATION,
-        const.FUNCTION_SET_ROBOT_TRANSFORMATION_MATRIX,
-    ))
+    NAVIGATION_TOPICS = (
+        const.UPDATE_TRACKER_POSES,
+        const.UPDATE_DISPLACEMENT_TO_TARGET,
+        const.COIL_AT_TARGET,
+    )
+    FEEDBACK_CONTEXT_TOPICS = (
+        const.SET_TARGET,
+        const.UNSET_TARGET,
+        const.SET_OBJECTIVE,
+        const.SET_COIL_INDEX,
+        const.SET_TRACKER_FIDUCIALS,
+        const.RESET_ROBOT_MATRIX,
+        const.ROBOT_MATRIX_ESTIMATION,
+        const.SET_ROBOT_TRANSFORMATION_MATRIX,
+    )
 
     def __init__(self, remote_host, robot_id=0):
         # shortcut: command floods still need sender backpressure; navigation never enters these queues.
@@ -90,7 +90,7 @@ class RemoteControl:
 
         received_at = time.monotonic()
         with self.__lock:
-            if topic == self.TRACKER_POSES_TOPIC:
+            if topic == const.UPDATE_TRACKER_POSES:
                 poses = data.get("poses")
                 visibilities = data.get("visibilities")
                 valid = (
@@ -105,7 +105,7 @@ class RemoteControl:
                 self.__visibility_losses.update(
                     index for index, visible in enumerate(visibilities) if not visible
                 )
-            elif topic == self.DISPLACEMENT_TOPIC:
+            elif topic == const.UPDATE_DISPLACEMENT_TO_TARGET:
                 displacement = data.get("displacement")
                 valid = self.__valid_pose(displacement)
                 self.__set_fault("Invalid navigation displacement", not valid)
@@ -115,7 +115,7 @@ class RemoteControl:
                     "Coordinates from neuronavigation are frozen",
                     self.__stall_monitor.update(displacement),
                 )
-            elif topic == self.COIL_AT_TARGET_TOPIC:
+            elif topic == const.COIL_AT_TARGET:
                 valid = data.get("state") in (True, False)
                 self.__set_fault("Invalid coil target status", not valid)
                 if not valid:
@@ -125,8 +125,8 @@ class RemoteControl:
                 # shortcut: receive times are local; matching acquisition frames needs source frame IDs.
                 self.__state[topic] = (msg, received_at)
             else:
-                if topic == const.PUB_MESSAGES[const.FUNCTION_UNSET_TARGET] or (
-                    topic == const.PUB_MESSAGES[const.FUNCTION_SET_FREE_DRIVE] and data.get("set") is True
+                if topic == const.UNSET_TARGET or (
+                    topic == const.SET_FREE_DRIVE and data.get("set") is True
                 ):
                     self.__enqueue_stop("Stopping before " + topic, show_warning=False)
                 self.__enqueue_command(msg)
@@ -143,14 +143,14 @@ class RemoteControl:
     def __enqueue_command(self, msg):
         self.__sequence += 1
         command = ControlCommand(msg, self.__sequence, self.__state.copy())
-        if msg["topic"] == self.OBJECTIVE_TOPIC and msg["data"].get("objective") == RobotObjective.NONE.value:
+        if msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value:
             self.__stops.append(command)
             self.__last_stop_sequence = command.sequence
         else:
             self.__commands.append(command)
         if msg["topic"] in self.FEEDBACK_CONTEXT_TOPICS:
-            self.__state.pop(self.DISPLACEMENT_TOPIC, None)
-            self.__state.pop(self.COIL_AT_TARGET_TOPIC, None)
+            self.__state.pop(const.UPDATE_DISPLACEMENT_TO_TARGET, None)
+            self.__state.pop(const.COIL_AT_TARGET, None)
         self.__commands_ready.set()
 
     def __set_fault(self, reason, active):
@@ -162,7 +162,7 @@ class RemoteControl:
 
     def __enqueue_stop(self, reason, show_warning=True):
         self.__enqueue_command({
-            "topic": self.OBJECTIVE_TOPIC,
+            "topic": const.SET_OBJECTIVE,
             "data": {
                 "objective": RobotObjective.NONE.value,
                 "robot_id": self.robot_id,
@@ -199,8 +199,8 @@ class RemoteControl:
 
     def command_rejection(self, command):
         msg = command.message
-        automatic_motion = msg["topic"] == self.OBJECTIVE_TOPIC and msg["data"].get("objective") != RobotObjective.NONE.value
-        enables_freedrive = msg["topic"] == const.PUB_MESSAGES[const.FUNCTION_SET_FREE_DRIVE] and msg["data"].get("set") is True
+        automatic_motion = msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") != RobotObjective.NONE.value
+        enables_freedrive = msg["topic"] == const.SET_FREE_DRIVE and msg["data"].get("set") is True
         with self.__lock:
             if (automatic_motion or enables_freedrive) and command.sequence < self.__last_stop_sequence:
                 return "Movement request cancelled by a newer stop"
@@ -217,8 +217,8 @@ class RemoteControl:
             if self.__stops or self.__commands:
                 return None
             state = self.__state.copy()
-            if self.TRACKER_POSES_TOPIC in state:
-                self.last_nav_update_time = state[self.TRACKER_POSES_TOPIC][1]
+            if const.UPDATE_TRACKER_POSES in state:
+                self.last_nav_update_time = state[const.UPDATE_TRACKER_POSES][1]
             return state
 
     def take_visibility_losses(self):
@@ -463,24 +463,24 @@ def main(connection=None):
         connection_type = "server"
 
     message_handlers = {
-        const.PUB_MESSAGES[const.FUNCTION_CONNECT_TO_ROBOT]: robot_control.on_robot_connection,
-        const.PUB_MESSAGES[const.FUNCTION_SET_TARGET]: robot_control.on_set_target,
-        const.PUB_MESSAGES[const.FUNCTION_UNSET_TARGET]: robot_control.on_unset_target,
-        const.PUB_MESSAGES[const.FUNCTION_SET_TRACKER_FIDUCIALS]: robot_control.on_set_tracker_fiducials,
-        const.PUB_MESSAGES[const.FUNCTION_COLLECT_COORDINATES_TO_ROBOT_MATRIX]: robot_control.on_create_point,
-        const.PUB_MESSAGES[const.FUNCTION_RESET_ROBOT_MATRIX]: robot_control.on_reset_robot_matrix,
-        const.PUB_MESSAGES[const.FUNCTION_ROBOT_MATRIX_ESTIMATION]: robot_control.on_robot_matrix_estimation,
-        const.PUB_MESSAGES[const.FUNCTION_SET_ROBOT_TRANSFORMATION_MATRIX]: robot_control.on_set_robot_transformation_matrix,
-        const.PUB_MESSAGES[const.FUNCTION_SET_OBJECTIVE]: robot_control.on_set_objective,
-        const.PUB_MESSAGES[const.FUNCTION_SET_FREE_DRIVE]: robot_control.on_set_freedrive,
-        const.PUB_MESSAGES[const.FUNCTION_CHECK_CONNECTION]: robot_control.on_check_connection_robot,
-        const.PUB_MESSAGES[const.FUNCTION_SET_PRESSURE_SET_POINT]: robot_control.on_set_pressure_set_point,
-        const.PUB_MESSAGES[const.FUNCTION_UPDATE_CONFIG]: robot_control.set_config,
-        const.PUB_MESSAGES[const.FUNCTION_UPDATE_PID]: robot_control.update_pid_values,
-        const.PUB_MESSAGES[const.FUNCTION_REQUEST_CONFIG]: robot_control.send_config,
-        const.PUB_MESSAGES[const.FUNCTION_REQUEST_PID]: robot_control.send_pid_factors,
-        const.PUB_MESSAGES[const.FUNCTION_SET_COIL_INDEX]: robot_control.on_set_coil_index,
-        const.PUB_MESSAGES[const.FUNCTION_CLEAN_ERRORS]: robot_control.on_clean_errors,
+        const.CONNECT_TO_ROBOT: robot_control.on_robot_connection,
+        const.SET_TARGET: robot_control.on_set_target,
+        const.UNSET_TARGET: robot_control.on_unset_target,
+        const.SET_TRACKER_FIDUCIALS: robot_control.on_set_tracker_fiducials,
+        const.COLLECT_COORDINATES_TO_ROBOT_MATRIX: robot_control.on_create_point,
+        const.RESET_ROBOT_MATRIX: robot_control.on_reset_robot_matrix,
+        const.ROBOT_MATRIX_ESTIMATION: robot_control.on_robot_matrix_estimation,
+        const.SET_ROBOT_TRANSFORMATION_MATRIX: robot_control.on_set_robot_transformation_matrix,
+        const.SET_OBJECTIVE: robot_control.on_set_objective,
+        const.SET_FREE_DRIVE: robot_control.on_set_freedrive,
+        const.CHECK_CONNECTION: robot_control.on_check_connection_robot,
+        const.SET_PRESSURE_SET_POINT: robot_control.on_set_pressure_set_point,
+        const.UPDATE_CONFIG: robot_control.set_config,
+        const.UPDATE_PID: robot_control.update_pid_values,
+        const.REQUEST_CONFIG: robot_control.send_config,
+        const.REQUEST_PID: robot_control.send_pid_factors,
+        const.SET_COIL_INDEX: robot_control.on_set_coil_index,
+        const.CLEAN_ERRORS: robot_control.on_clean_errors,
     }
 
     previous_success = False
@@ -500,7 +500,7 @@ def main(connection=None):
                         remote_control.complete_command(command)
                         continue
 
-                    is_stop = msg["topic"] == remote_control.OBJECTIVE_TOPIC and msg["data"].get("objective") == RobotObjective.NONE.value
+                    is_stop = msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value
                     if is_stop:
                         success = robot_control.on_stop(msg["data"])
                     else:

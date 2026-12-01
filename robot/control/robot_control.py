@@ -266,7 +266,7 @@ class RobotControl:
         self._reset_displacement_feedback()
         self.coil_index = data["coil_idx"]
         # Reselect the coil even when the latest tracker packet has not changed.
-        self._applied_navigation.pop(const.PUB_MESSAGES[const.FUNCTION_UPDATE_TRACKER_POSES], None)
+        self._applied_navigation.pop(const.UPDATE_TRACKER_POSES, None)
 
     def on_create_point(self, data):
         if self.create_calibration_point():
@@ -419,13 +419,13 @@ class RobotControl:
         for topic, (msg, received_at) in state.items():
             if received_at <= self._applied_navigation.get(topic, -1):
                 continue
-            if topic == const.PUB_MESSAGES[const.FUNCTION_UPDATE_TRACKER_POSES]:
+            if topic == const.UPDATE_TRACKER_POSES:
                 self.on_update_tracker_poses(msg["data"])
-            elif topic == const.PUB_MESSAGES[const.FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET]:
+            elif topic == const.UPDATE_DISPLACEMENT_TO_TARGET:
                 self.on_update_displacement_to_target(
                     msg["data"], received_at=received_at
                 )
-            elif topic == const.PUB_MESSAGES[const.FUNCTION_COIL_AT_TARGET]:
+            elif topic == const.COIL_AT_TARGET:
                 self.on_coil_at_target(msg["data"])
             self._applied_navigation[topic] = received_at
 

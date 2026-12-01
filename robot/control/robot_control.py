@@ -412,7 +412,8 @@ class RobotControl:
         self.on_set_objective(data)
         if data.get("reason"):
             print(data["reason"])
-            self.send_warning_to_neuronavigation(data["reason"])
+            if data.get("show_warning", True) or not success:
+                self.send_warning_to_neuronavigation(data["reason"])
         return success
 
     def apply_navigation_state(self, state):

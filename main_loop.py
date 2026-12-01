@@ -128,7 +128,7 @@ class RemoteControl:
                 if topic == const.PUB_MESSAGES[const.FUNCTION_UNSET_TARGET] or (
                     topic == const.PUB_MESSAGES[const.FUNCTION_SET_FREE_DRIVE] and data.get("set") is True
                 ):
-                    self.__enqueue_stop("Stopping before " + topic)
+                    self.__enqueue_stop("Stopping before " + topic, show_warning=False)
                 self.__enqueue_command(msg)
 
     @staticmethod
@@ -160,10 +160,15 @@ class RemoteControl:
         elif not active:
             self.__faults.discard(reason)
 
-    def __enqueue_stop(self, reason):
+    def __enqueue_stop(self, reason, show_warning=True):
         self.__enqueue_command({
             "topic": self.OBJECTIVE_TOPIC,
-            "data": {"objective": RobotObjective.NONE.value, "robot_id": self.robot_id, "reason": reason},
+            "data": {
+                "objective": RobotObjective.NONE.value,
+                "robot_id": self.robot_id,
+                "reason": reason,
+                "show_warning": show_warning,
+            },
         })
 
     def __on_restart_main_loop(self):

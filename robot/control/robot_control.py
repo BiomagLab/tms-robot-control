@@ -156,6 +156,10 @@ class RobotControl:
             return False
         set = data["set"]
         if set is True:
+            rejection = self.robot_state_controller.operation_rejection()
+            if rejection:
+                print(rejection)
+                return False
             return self.robot.enable_free_drive()
         return self.robot.disable_free_drive()
 
@@ -375,6 +379,14 @@ class RobotControl:
 
     def on_set_objective(self, data):
         objective = data["objective"]
+        if objective != RobotObjective.NONE.value:
+            if self.robot_state_controller is None:
+                print("Cannot start motion: robot is not connected")
+                return False
+            rejection = self.robot_state_controller.operation_rejection()
+            if rejection:
+                print(rejection)
+                return False
         self._reset_displacement_feedback()
         self.objective = RobotObjective(objective)
 
@@ -407,12 +419,17 @@ class RobotControl:
         self.send_objective_to_neuronavigation()
 
     def on_stop(self, data):
-        success = self.stop_robot() if self.robot is not None else True
         self.on_set_objective(data)
+        success = self.robot_state_controller.request_stop() if self.robot is not None else True
+        warning = None
         if data.get("reason"):
             print(data["reason"])
-            if data.get("show_warning", True) or not success:
-                self.send_warning_to_neuronavigation(data["reason"])
+            if data.get("show_warning", True):
+                warning = data["reason"]
+        if not success:
+            self.robot_pose_storage.SetRobotPose([None] * 6)
+            warning = self.robot_state_controller.operation_rejection()
+        self.update_navigation_variables(warning)
         return success
 
     def apply_navigation_state(self, state):
@@ -617,10 +634,12 @@ class RobotControl:
             robot.initialize()
             print("Robot initialized.")
 
+            self.robot_pose_storage.SetRobotPose([None] * 6)
             # Initialize the robot state controller.
             self.robot_state_controller = RobotStateController(
                 robot=robot,
                 config=self.config,
+                stop_retry_interval=self.robot_config["sleep"],
             )
 
             self.robot = robot
@@ -807,11 +826,12 @@ class RobotControl:
                 self._set_pressure_pid_active(False)
 
     def stop_robot(self):
-        success = self.robot.stop_robot()
-        if success:
-            self.robot_state_controller.set_state_to_stopping()
-        else:
+        success = self.robot_state_controller.stop_robot()
+        if not success:
             print("Error: Could not stop the robot")
+            self.robot_pose_storage.SetRobotPose([None] * 6)
+            if self.objective != RobotObjective.NONE:
+                self.on_set_objective({"objective": RobotObjective.NONE.value})
 
         return success
 
@@ -821,8 +841,14 @@ class RobotControl:
         # Only update the robot pose if the robot pose could be read.
         if success:
             self.robot_pose_storage.SetRobotPose(robot_pose)
+        else:
+            self.robot_pose_storage.SetRobotPose([None] * 6)
+        return success
 
     def create_calibration_point(self):
+        if self.robot_state_controller is None or self.robot_state_controller.operation_rejection():
+            print("Cannot collect coordinates: robot state is not confirmed")
+            return False
         coil_visible = self.tracker.coil_visible
         coil_pose = self.tracker.coil_pose
 
@@ -1322,7 +1348,7 @@ class RobotControl:
         now = time.time()
         if warning:
             # New warning → store and timestamp it
-            if warning != self.active_warning:
+            if warning != self.active_warning or warning != self.last_warning:
                 self.active_warning = warning
                 self.warning_timestamp = now
                 print(warning)
@@ -1338,21 +1364,37 @@ class RobotControl:
                 self.send_force_stability_to_neuronavigation(self.z_offset)
 
     def update(self):
-        if self.remote_control and self.remote_control.peek_command() is not None:
-            return True
         # Check if the robot is connected.
         if not self.robot.is_connected():
+            if self.remote_control and self.remote_control.peek_command() is not None:
+                return True
             print("Error: Robot is not connected")
 
             success = self.reconnect_to_robot()
             if not success:
                 return False
 
-        # Update the robot pose.
-        self.update_robot_pose()
-
-        # Update the robot state.
+        # State transitions and stop retries must progress even with commands pending.
+        previous_rejection = self.robot_state_controller.operation_rejection()
         self.robot_state_controller.update()
+        rejection = self.robot_state_controller.operation_rejection()
+        if rejection:
+            if self.objective != RobotObjective.NONE:
+                self.on_set_objective({"objective": RobotObjective.NONE.value})
+            self.update_navigation_variables(rejection)
+            return True
+        if previous_rejection and self.active_warning == previous_rejection:
+            self.send_warning_to_neuronavigation("")
+            self.active_warning = None
+        if self.remote_control and self.remote_control.peek_command() is not None:
+            return True
+
+        if not self.update_robot_pose():
+            self.on_stop({
+                "objective": RobotObjective.NONE.value,
+                "reason": "Robot pose is unavailable; stopping robot",
+            })
+            return False
 
         if self.config["use_force_sensor"] and self.force_sensor is not None:
             self.force_sensor.update_force_buffer()

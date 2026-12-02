@@ -497,26 +497,19 @@ def main(connection=None):
                     if rejection:
                         print(f"{rejection}: {msg['topic']}")
                         robot_control.send_warning_to_neuronavigation(rejection)
-                        remote_control.complete_command(command)
-                        continue
-
-                    is_stop = msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value
-                    if is_stop:
-                        success = robot_control.on_stop(msg["data"])
                     else:
-                        robot_control.apply_navigation_state(command.state)
-                        result = message_handlers[msg["topic"]](msg["data"])
-                        if result is False:
-                            warning = f"Command failed: {msg['topic']}"
-                            print(warning)
-                            robot_control.send_warning_to_neuronavigation(warning)
-                        success = True
+                        is_stop = msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value
+                        if is_stop:
+                            robot_control.on_stop(msg["data"])
+                        else:
+                            robot_control.apply_navigation_state(command.state)
+                            result = message_handlers[msg["topic"]](msg["data"])
+                            if result is False:
+                                warning = f"Command failed: {msg['topic']}"
+                                print(warning)
+                                robot_control.send_warning_to_neuronavigation(warning)
 
-                    if success:
-                        remote_control.complete_command(command)
-                    else:
-                        time.sleep(period)
-                    continue
+                    remote_control.complete_command(command)
 
             remaining = next_cycle - time.monotonic()
             if remaining > 0:

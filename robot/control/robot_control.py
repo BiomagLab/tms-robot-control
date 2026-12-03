@@ -160,8 +160,12 @@ class RobotControl:
             if rejection:
                 print(rejection)
                 return False
-            return self.robot.enable_free_drive()
-        return self.robot.disable_free_drive()
+            success = self.robot.enable_free_drive()
+        else:
+            success = self.robot.disable_free_drive()
+        if success is not False:
+            self.robot_state_controller.notify_recovery()
+        return success
 
     def on_set_pressure_set_point(self, data):
         pressure = data["pressure"]
@@ -639,7 +643,6 @@ class RobotControl:
             self.robot_state_controller = RobotStateController(
                 robot=robot,
                 config=self.config,
-                stop_retry_interval=self.robot_config["sleep"],
             )
 
             self.robot = robot
@@ -981,6 +984,7 @@ class RobotControl:
         success = self.robot.connect()
         if success:
             print("Reconnected to robot")
+            self.robot_state_controller.notify_recovery()
         else:
             print("Error: Could not reconnect to robot")
 
@@ -1508,4 +1512,8 @@ class RobotControl:
     def on_clean_errors(self, data):
         if self.robot:
             self.on_set_objective({"objective": RobotObjective.NONE.value})
-            self.robot.clean_errors()
+            success = self.robot.clean_errors()
+            if success is not False:
+                self.robot_state_controller.notify_recovery()
+            return success
+        return False

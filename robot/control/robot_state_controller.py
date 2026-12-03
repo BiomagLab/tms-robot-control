@@ -29,9 +29,12 @@ class RobotStateController:
     - STOP_FAILED: A stop was not acknowledged; motion stays blocked while it is retried.
     """
 
-    def __init__(self, robot, config, stop_retry_interval):
+    STOP_RETRY_INITIAL_SECONDS = 0.1
+    STOP_RETRY_MAX_SECONDS = 1.0
+
+    def __init__(self, robot, config):
         self.robot = robot
-        self.stop_retry_interval = stop_retry_interval
+        self.stop_retry_interval = self.STOP_RETRY_INITIAL_SECONDS
         self.next_stop_retry = 0.0
 
         self.dwell_time = (
@@ -191,6 +194,11 @@ class RobotStateController:
             return False
         return self.stop_robot()
 
+    def notify_recovery(self):
+        if self.state == RobotState.STOP_FAILED:
+            self.stop_retry_interval = self.STOP_RETRY_INITIAL_SECONDS
+            self.next_stop_retry = 0.0
+
     def stop_robot(self):
         self.previous_state = self.state
         try:
@@ -200,6 +208,13 @@ class RobotStateController:
             success = False
         self.state = RobotState.STOPPING if success else RobotState.STOP_FAILED
         self.not_moving_counter = 0
-        self.next_stop_retry = time.monotonic() + self.stop_retry_interval
+        if success:
+            self.stop_retry_interval = self.STOP_RETRY_INITIAL_SECONDS
+            self.next_stop_retry = 0.0
+        else:
+            self.next_stop_retry = time.monotonic() + self.stop_retry_interval
+            self.stop_retry_interval = min(
+                self.stop_retry_interval * 2, self.STOP_RETRY_MAX_SECONDS
+            )
         self.print_state()
         return success

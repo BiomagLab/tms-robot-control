@@ -412,10 +412,10 @@ class RobotControl:
             # Only enable pressure-guided PID during the acquisition cycle for a fresh
             # target. Once a stable z_offset has been sent, keep it off until a new
             # target arrives.
-            if self.objective == RobotObjective.TRACK_TARGET and not self._pressure_pid_done_for_current_target:
-                self._set_pressure_pid_active(True)
-            else:
-                self._set_pressure_pid_active(False)
+            self._set_pressure_pid_active(
+                self.objective == RobotObjective.TRACK_TARGET
+                and not self._pressure_pid_done_for_current_target
+            )
             self.pid_group.clear()
 
         # Send the objective back to neuronavigation. This is a form of acknowledgment; it is used to update the robot-related

@@ -424,14 +424,13 @@ class RobotControl:
 
     def on_stop(self, data):
         self.on_set_objective(data)
-        success = self.robot_state_controller.request_stop() if self.robot is not None else True
+        success = self.stop_robot() if self.robot is not None else True
         warning = None
         if data.get("reason"):
             print(data["reason"])
             if data.get("show_warning", True):
                 warning = data["reason"]
         if not success:
-            self.robot_pose_storage.SetRobotPose([None] * 6)
             warning = self.robot_state_controller.operation_rejection()
         self.update_navigation_variables(warning)
         return success
@@ -829,7 +828,7 @@ class RobotControl:
                 self._set_pressure_pid_active(False)
 
     def stop_robot(self):
-        success = self.robot_state_controller.stop_robot()
+        success = self.robot_state_controller.request_stop()
         if not success:
             print("Error: Could not stop the robot")
             self.robot_pose_storage.SetRobotPose([None] * 6)

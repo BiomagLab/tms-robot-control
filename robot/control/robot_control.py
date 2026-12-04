@@ -450,9 +450,7 @@ class RobotControl:
             self._applied_navigation[topic] = received_at
 
     def check_navigation_safety(self):
-        if self.remote_control is None:
-            return
-        losses = self.remote_control.take_visibility_losses()
+        losses = self.remote_control.take_visibility_losses() if self.remote_control else ()
         if (
             self.objective == RobotObjective.TRACK_TARGET
             and self.config["stop_robot_if_head_not_visible"]
@@ -461,7 +459,13 @@ class RobotControl:
                 or not self.tracker.head_visible or not self.tracker.coil_visible
             )
         ):
-            self.remote_control.request_stop("Head or coil visibility was lost")
+            if self.robot_state_controller.get_state() != RobotState.STOPPING:
+                self.stop_robot()
+            self.movement_algorithm.reset_state()
+            self._reset_displacement_feedback()
+            self.update_navigation_variables("Warning: Head or coil marker is not visible")
+            return True
+        return False
 
     def compute_target_in_robot_space(self):
         # If the displacement to the target is not available, return early.
@@ -1061,27 +1065,7 @@ class RobotControl:
             print("Error: Transformation matrix from tracker to robot is not available")
             return False, ""
 
-        # Check if head is visible.
-        if (
-            self.head_pose_in_robot_space is None
-            or not self.tracker.head_visible
-            or not self.tracker.coil_visible
-        ):
-            if self.config["stop_robot_if_head_not_visible"]:
-                warning = "Warning: Head or coil marker is not visible"
-                print(warning)
-
-                # Stop the robot. This is done because if the head marker is not visible, we cannot trust that the ongoing
-                # movement does not collide with the head.
-                self.stop_robot()
-
-                # Reset the state of the movement algorithm. This is done because the movement algorithm may have trouble
-                # resuming the state after the robot is stopped - this is the case for 'directly upward' algorithm - hence,
-                # it's better to continue from a known, well-defined state.
-                self.movement_algorithm.reset_state()
-
-                return True, warning
-
+        if not self.tracker.head_visible or not self.tracker.coil_visible:
             print("Warning: Head marker is not visible")
 
         # Check that the head is not moving too fast.
@@ -1413,18 +1397,20 @@ class RobotControl:
             if state is None:
                 return True
             self.apply_navigation_state(state)
-            self.check_navigation_safety()
-            if self.objective == RobotObjective.TRACK_TARGET:
-                now = time.monotonic()
-                if (
-                    self.remote_control.get_time_since_last_update() > const.MAX_NAVIGATION_UPDATE_GAP_SECONDS
-                    or (
-                        self.last_displacement_update_time is not None
-                        and now - self.last_displacement_update_time > 0.3
-                    )
-                ):
-                    self.remote_control.request_stop("Navigation data is too old")
-                    return True
+
+        if self.check_navigation_safety():
+            return True
+        if self.remote_control and self.objective == RobotObjective.TRACK_TARGET:
+            now = time.monotonic()
+            if (
+                self.remote_control.get_time_since_last_update() > const.MAX_NAVIGATION_UPDATE_GAP_SECONDS
+                or (
+                    self.last_displacement_update_time is not None
+                    and now - self.last_displacement_update_time > 0.3
+                )
+            ):
+                self.remote_control.request_stop("Navigation data is too old")
+                return True
 
         self.update_displacement_to_target()
         self.update_state_variables()

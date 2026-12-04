@@ -406,6 +406,30 @@ def get_config():
     return config
 
 
+def process_next_command(remote_control, robot_control, message_handlers):
+    command = remote_control.peek_command()
+    if command is None:
+        return
+
+    msg = command.message
+    topic = msg["topic"]
+    rejection = remote_control.command_rejection(command)
+    if rejection:
+        print(f"{rejection}: {topic}")
+        robot_control.send_warning_to_neuronavigation(rejection)
+    elif topic == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value:
+        robot_control.on_stop(msg["data"])
+    else:
+        robot_control.apply_navigation_state(command.state)
+        result = message_handlers[topic](msg["data"])
+        if result is False:
+            warning = f"Command failed: {topic}"
+            print(warning)
+            robot_control.send_warning_to_neuronavigation(warning)
+
+    remote_control.complete_command(command)
+
+
 def main(connection=None):
     # Parse robot_id from command line arguments
     robot_id = 0
@@ -490,26 +514,7 @@ def main(connection=None):
         while True:
             if connection_type == "server":
                 robot_control.check_navigation_safety()
-                command = remote_control.peek_command()
-                if command is not None:
-                    msg = command.message
-                    rejection = remote_control.command_rejection(command)
-                    if rejection:
-                        print(f"{rejection}: {msg['topic']}")
-                        robot_control.send_warning_to_neuronavigation(rejection)
-                    else:
-                        is_stop = msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value
-                        if is_stop:
-                            robot_control.on_stop(msg["data"])
-                        else:
-                            robot_control.apply_navigation_state(command.state)
-                            result = message_handlers[msg["topic"]](msg["data"])
-                            if result is False:
-                                warning = f"Command failed: {msg['topic']}"
-                                print(warning)
-                                robot_control.send_warning_to_neuronavigation(warning)
-
-                    remote_control.complete_command(command)
+                process_next_command(remote_control, robot_control, message_handlers)
 
             remaining = next_cycle - time.monotonic()
             if remaining > 0:

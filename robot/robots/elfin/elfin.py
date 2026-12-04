@@ -71,10 +71,16 @@ class Elfin(Robot):
         return self.connection.get_pose()
 
     def is_moving(self):
-        return self.connection.get_motion_state() == MotionState.IN_MOTION
+        state = self.connection.get_motion_state()
+        if state in (MotionState.ERROR, MotionState.UNKNOWN):
+            return None
+        return state == MotionState.IN_MOTION
 
     def is_error_state(self):
-        return self.connection.get_motion_state() == MotionState.ERROR
+        state = self.connection.get_motion_state()
+        if state == MotionState.UNKNOWN:
+            return None
+        return state == MotionState.ERROR
 
     def read_force_sensor(self):
         return self.connection.read_force_sensor()

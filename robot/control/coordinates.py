@@ -4,6 +4,18 @@ import robot.control.robot_processing as robot_process
 import robot.transformations as tr
 
 
+class CoordinateStallMonitor:
+    def __init__(self):
+        self.previous = None
+        self.count = 0
+
+    def update(self, coordinates):
+        same = self.previous is not None and np.array_equal(coordinates, self.previous)
+        self.count = min(self.count + 1, 20) if same else 1
+        self.previous = coordinates.copy()
+        return self.count == 20
+
+
 class RobotPoseStorage:
     """
     Class to set/send robot pose.

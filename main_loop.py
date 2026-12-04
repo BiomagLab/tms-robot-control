@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
+import asyncio
+import math
 import os
 import sys
 import time
-from threading import Lock
+from collections import deque
+from dataclasses import dataclass
+from threading import Event, Lock, Thread
 
 import numpy as np
 import socketio
@@ -10,16 +14,52 @@ from dotenv import load_dotenv
 
 import robot.constants as const
 from robot.control.color import Color
+from robot.control.coordinates import CoordinateStallMonitor
 from robot.control.robot_control import RobotControl, RobotObjective
 
 
+@dataclass(frozen=True)
+class ControlCommand:
+    message: dict
+    sequence: int
+    state: dict
+
+
 class RemoteControl:
+    NAVIGATION_TOPICS = (
+        const.UPDATE_TRACKER_POSES,
+        const.UPDATE_DISPLACEMENT_TO_TARGET,
+        const.COIL_AT_TARGET,
+    )
+    FEEDBACK_CONTEXT_TOPICS = (
+        const.SET_TARGET,
+        const.UNSET_TARGET,
+        const.SET_OBJECTIVE,
+        const.SET_COIL_INDEX,
+        const.SET_TRACKER_FIDUCIALS,
+        const.RESET_ROBOT_MATRIX,
+        const.ROBOT_MATRIX_ESTIMATION,
+        const.SET_ROBOT_TRANSFORMATION_MATRIX,
+    )
+
     def __init__(self, remote_host, robot_id=0):
-        self.__buffer = []
+        # shortcut: command floods still need sender backpressure; navigation never enters these queues.
+        self.__commands = deque()
+        self.__stops = deque()
+        self.__state = {}
+        self.__sequence = 0
+        self.__last_stop_sequence = 0
+        self.__visibility_losses = set()
+        self.__faults = set()
+        self.__stall_monitor = CoordinateStallMonitor()
+        self.__commands_ready = Event()
         self.__remote_host = remote_host
         self.robot_id = robot_id
-        self.__connected = False
-        self.__sio = socketio.Client()
+        self.__sio = socketio.AsyncClient(handle_sigint=False)
+        self.__loop = asyncio.new_event_loop()
+        self.__shutdown = asyncio.Event()
+        self.__send_lock = asyncio.Lock()
+        self.__thread = None
 
         self.__sio.on("connect", self.__on_connect)
         self.__sio.on("disconnect", self.__on_disconnect)
@@ -27,21 +67,109 @@ class RemoteControl:
         self.__sio.on("restart_robot_main_loop", self.__on_restart_main_loop)
         self.__lock = Lock()
 
-        self.last_nav_update_time = time.time()  # Track last navigation update
+        self.last_nav_update_time = time.monotonic()
 
     def __on_connect(self):
         print("Connected to {}".format(self.__remote_host))
-        self.__connected = True
 
     def __on_disconnect(self):
         print("Disconnected")
-        self.__connected = False
 
     def __on_message_receive(self, msg):
-        self.__lock.acquire()
-        self.__buffer.append(msg)
-        self.last_nav_update_time = time.time()  # Refresh on any incoming data
-        self.__lock.release()
+        if not isinstance(msg, dict) or msg.get("topic") not in const.PUB_MESSAGES:
+            return
+        data = msg.get("data")
+        if not isinstance(data, dict):
+            return
+        topic = msg["topic"]
+        robot_id = data.get("robot_id", 0)
+        if robot_id != self.robot_id and not (
+            topic in const.PUB_MESSAGES_WL and robot_id == -1
+        ):
+            return
+
+        received_at = time.monotonic()
+        with self.__lock:
+            if topic == const.UPDATE_TRACKER_POSES:
+                poses = data.get("poses")
+                visibilities = data.get("visibilities")
+                valid = (
+                    isinstance(poses, list) and isinstance(visibilities, list)
+                    and len(poses) >= 3 and len(poses) == len(visibilities)
+                    and all(self.__valid_pose(pose) for pose in poses)
+                    and all(value in (True, False) for value in visibilities)
+                )
+                self.__set_fault("Invalid tracker coordinates", not valid)
+                if not valid:
+                    return
+                self.__visibility_losses.update(
+                    index for index, visible in enumerate(visibilities) if not visible
+                )
+            elif topic == const.UPDATE_DISPLACEMENT_TO_TARGET:
+                displacement = data.get("displacement")
+                valid = self.__valid_pose(displacement)
+                self.__set_fault("Invalid navigation displacement", not valid)
+                if not valid:
+                    return
+                self.__set_fault(
+                    "Coordinates from neuronavigation are frozen",
+                    self.__stall_monitor.update(displacement),
+                )
+            elif topic == const.COIL_AT_TARGET:
+                valid = data.get("state") in (True, False)
+                self.__set_fault("Invalid coil target status", not valid)
+                if not valid:
+                    return
+
+            if topic in self.NAVIGATION_TOPICS:
+                # shortcut: receive times are local; matching acquisition frames needs source frame IDs.
+                self.__state[topic] = (msg, received_at)
+            else:
+                if topic == const.UNSET_TARGET or (
+                    topic == const.SET_FREE_DRIVE and data.get("set") is True
+                ):
+                    self.__enqueue_stop("Stopping before " + topic, show_warning=False)
+                self.__enqueue_command(msg)
+
+    @staticmethod
+    def __valid_pose(pose):
+        try:
+            return isinstance(pose, list) and len(pose) == 6 and all(
+                type(value) in (int, float) and math.isfinite(value) for value in pose
+            )
+        except OverflowError:
+            return False
+
+    def __enqueue_command(self, msg):
+        self.__sequence += 1
+        command = ControlCommand(msg, self.__sequence, self.__state.copy())
+        if msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value:
+            self.__stops.append(command)
+            self.__last_stop_sequence = command.sequence
+        else:
+            self.__commands.append(command)
+        if msg["topic"] in self.FEEDBACK_CONTEXT_TOPICS:
+            self.__state.pop(const.UPDATE_DISPLACEMENT_TO_TARGET, None)
+            self.__state.pop(const.COIL_AT_TARGET, None)
+        self.__commands_ready.set()
+
+    def __set_fault(self, reason, active):
+        if active and reason not in self.__faults:
+            self.__faults.add(reason)
+            self.__enqueue_stop(reason)
+        elif not active:
+            self.__faults.discard(reason)
+
+    def __enqueue_stop(self, reason, show_warning=True):
+        self.__enqueue_command({
+            "topic": const.SET_OBJECTIVE,
+            "data": {
+                "objective": RobotObjective.NONE.value,
+                "robot_id": self.robot_id,
+                "reason": reason,
+                "show_warning": show_warning,
+            },
+        })
 
     def __on_restart_main_loop(self):
         """Restarts the current program.
@@ -55,28 +183,93 @@ class RemoteControl:
         #   causes here when it starts.
         pass
 
-    def get_buffer(self):
-        self.__lock.acquire()
-        res = self.__buffer.copy()
-        self.__buffer = []
-        self.__lock.release()
-        return res
+    def peek_command(self):
+        with self.__lock:
+            queue = self.__stops or self.__commands
+            return queue[0] if queue else None
+
+    def complete_command(self, command):
+        with self.__lock:
+            queue = self.__stops if self.__stops and self.__stops[0] is command else self.__commands
+            if not queue or queue[0] is not command:
+                raise ValueError("Command is no longer pending")
+            queue.popleft()
+            if not self.__stops and not self.__commands:
+                self.__commands_ready.clear()
+
+    def command_rejection(self, command):
+        msg = command.message
+        automatic_motion = msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") != RobotObjective.NONE.value
+        enables_freedrive = msg["topic"] == const.SET_FREE_DRIVE and msg["data"].get("set") is True
+        with self.__lock:
+            if (automatic_motion or enables_freedrive) and command.sequence < self.__last_stop_sequence:
+                return "Movement request cancelled by a newer stop"
+            if automatic_motion and self.__faults:
+                return "Tracking rejected: " + ", ".join(sorted(self.__faults))
+        return None
+
+    def request_stop(self, reason):
+        with self.__lock:
+            self.__enqueue_stop(reason)
+
+    def get_state(self):
+        with self.__lock:
+            if self.__stops or self.__commands:
+                return None
+            state = self.__state.copy()
+            if const.UPDATE_TRACKER_POSES in state:
+                self.last_nav_update_time = state[const.UPDATE_TRACKER_POSES][1]
+            return state
+
+    def take_visibility_losses(self):
+        with self.__lock:
+            losses = self.__visibility_losses
+            self.__visibility_losses = set()
+            return losses
+
+    def wait_for_commands(self, timeout):
+        self.__commands_ready.wait(timeout)
 
     def get_time_since_last_update(self):
-        return time.time() - self.last_nav_update_time
+        return time.monotonic() - self.last_nav_update_time
 
     def connect(self):
-        self.__sio.connect(self.__remote_host)
+        self.__thread = Thread(target=self.__run_transport, name="navigation-io", daemon=True)
+        self.__thread.start()
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self.__sio.connect(self.__remote_host), self.__loop
+            ).result()
+        except BaseException:
+            self.close()
+            raise
 
-        while not self.__connected:
-            print("Connecting...")
-            time.sleep(1.0)
+    def __run_transport(self):
+        # All callbacks share one I/O thread instead of creating a thread per packet.
+        asyncio.set_event_loop(self.__loop)
+        with asyncio.Runner(loop_factory=lambda: self.__loop) as runner:
+            runner.run(self.__wait_for_shutdown())
+
+    async def __wait_for_shutdown(self):
+        await self.__shutdown.wait()
+        await self.__sio.shutdown()
+
+    def close(self):
+        if self.__thread is not None:
+            self.__loop.call_soon_threadsafe(self.__shutdown.set)
+            self.__thread.join()
+            self.__thread = None
 
     def send_message(self, topic, data=None):
-        if data is None:
-            data = {}
-        data["robot_id"] = self.robot_id
-        self.__sio.emit("from_robot", {"topic": topic, "data": data})
+        data = dict(data or {}, robot_id=self.robot_id)
+        asyncio.run_coroutine_threadsafe(self.__send_message(topic, data), self.__loop)
+
+    async def __send_message(self, topic, data):
+        async with self.__send_lock:
+            try:
+                await self.__sio.emit("from_robot", {"topic": topic, "data": data})
+            except Exception as error:
+                print(f"Could not send '{topic}': {error}")
 
 
 # Run the script like this: python main_loop.py [--robot-id ID] [host] [port].
@@ -213,6 +406,30 @@ def get_config():
     return config
 
 
+def process_next_command(remote_control, robot_control, message_handlers):
+    command = remote_control.peek_command()
+    if command is None:
+        return
+
+    msg = command.message
+    topic = msg["topic"]
+    rejection = remote_control.command_rejection(command)
+    if rejection:
+        print(f"{rejection}: {topic}")
+        robot_control.send_warning_to_neuronavigation(rejection)
+    elif topic == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value:
+        robot_control.on_stop(msg["data"])
+    else:
+        robot_control.apply_navigation_state(command.state)
+        result = message_handlers[topic](msg["data"])
+        if result is False:
+            warning = f"Command failed: {topic}"
+            print(warning)
+            robot_control.send_warning_to_neuronavigation(warning)
+
+    remote_control.complete_command(command)
+
+
 def main(connection=None):
     # Parse robot_id from command line arguments
     robot_id = 0
@@ -269,75 +486,68 @@ def main(connection=None):
         )
         connection_type = "server"
 
+    message_handlers = {
+        const.CONNECT_TO_ROBOT: robot_control.on_robot_connection,
+        const.SET_TARGET: robot_control.on_set_target,
+        const.UNSET_TARGET: robot_control.on_unset_target,
+        const.SET_TRACKER_FIDUCIALS: robot_control.on_set_tracker_fiducials,
+        const.COLLECT_COORDINATES_TO_ROBOT_MATRIX: robot_control.on_create_point,
+        const.RESET_ROBOT_MATRIX: robot_control.on_reset_robot_matrix,
+        const.ROBOT_MATRIX_ESTIMATION: robot_control.on_robot_matrix_estimation,
+        const.SET_ROBOT_TRANSFORMATION_MATRIX: robot_control.on_set_robot_transformation_matrix,
+        const.SET_OBJECTIVE: robot_control.on_set_objective,
+        const.SET_FREE_DRIVE: robot_control.on_set_freedrive,
+        const.CHECK_CONNECTION: robot_control.on_check_connection_robot,
+        const.SET_PRESSURE_SET_POINT: robot_control.on_set_pressure_set_point,
+        const.UPDATE_CONFIG: robot_control.set_config,
+        const.UPDATE_PID: robot_control.update_pid_values,
+        const.REQUEST_CONFIG: robot_control.send_config,
+        const.REQUEST_PID: robot_control.send_pid_factors,
+        const.SET_COIL_INDEX: robot_control.on_set_coil_index,
+        const.CLEAN_ERRORS: robot_control.on_clean_errors,
+    }
+
     previous_success = False
-    while True:
+    period = robot_config["sleep"]
+    next_cycle = time.monotonic()
+    try:
+        while True:
+            if connection_type == "server":
+                robot_control.check_navigation_safety()
+                process_next_command(remote_control, robot_control, message_handlers)
+
+            remaining = next_cycle - time.monotonic()
+            if remaining > 0:
+                if connection_type == "server":
+                    remote_control.wait_for_commands(remaining)
+                else:
+                    time.sleep(remaining)
+                continue
+            # Run one fresh cycle even when several deadlines were missed.
+            next_cycle += (math.floor(-remaining / period) + 1) * period
+
+            if robot_control.robot:
+                success = robot_control.update()
+
+                if previous_success != success:
+                    # Reset objective if robot update was not successful.
+                    robot_control.objective = RobotObjective.NONE
+                    robot_control.send_objective_to_neuronavigation()
+
+                    if connection_type == "ros":
+                        connection.update_robot_status(success)
+
+                    elif connection_type == "server":
+                        # Send robot status to tms_robot_control via remote control.
+                        topic = "Robot to Neuronavigation: Update robot status"
+                        data = {"robot_status": success}
+                        remote_control.send_message(topic, data)
+
+                previous_success = success
+
+    finally:
         if connection_type == "server":
-            buf = remote_control.get_buffer()
-            if len(buf) == 0:
-                pass
-
-            elif any(item in [d["topic"] for d in buf] for item in const.PUB_MESSAGES):
-                topic = [d["topic"] for d in buf]
-
-                for i in range(len(buf)):
-                    if topic[i] in const.PUB_MESSAGES:
-                        msg_data = buf[i]["data"]
-
-                        if isinstance(msg_data, dict):
-                            msg_robot_id = msg_data.get("robot_id", 0)
-                            if msg_robot_id != robot_id:
-                                if topic[i] in const.PUB_MESSAGES_WL and msg_robot_id == -1:
-                                    pass
-                                else:
-                                    continue
-                        else:
-                            continue
-
-                        get_function = {
-                            const.FUNCTION_CONNECT_TO_ROBOT: robot_control.on_robot_connection,
-                            const.FUNCTION_SET_TARGET: robot_control.on_set_target,
-                            const.FUNCTION_UNSET_TARGET: robot_control.on_unset_target,
-                            const.FUNCTION_SET_TRACKER_FIDUCIALS: robot_control.on_set_tracker_fiducials,
-                            const.FUNCTION_UPDATE_TRACKER_POSES: robot_control.on_update_tracker_poses,
-                            const.FUNCTION_COLLECT_COORDINATES_TO_ROBOT_MATRIX: robot_control.on_create_point,
-                            const.FUNCTION_RESET_ROBOT_MATRIX: robot_control.on_reset_robot_matrix,
-                            const.FUNCTION_ROBOT_MATRIX_ESTIMATION: robot_control.on_robot_matrix_estimation,
-                            const.FUNCTION_SET_ROBOT_TRANSFORMATION_MATRIX: robot_control.on_set_robot_transformation_matrix,
-                            const.FUNCTION_COIL_AT_TARGET: robot_control.on_coil_at_target,
-                            const.FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET: robot_control.on_update_displacement_to_target,
-                            const.FUNCTION_SET_OBJECTIVE: robot_control.on_set_objective,
-                            const.FUNCTION_SET_FREE_DRIVE: robot_control.on_set_freedrive,
-                            const.FUNCTION_CHECK_CONNECTION: robot_control.on_check_connection_robot,
-                            const.FUNCTION_SET_PRESSURE_SET_POINT: robot_control.on_set_pressure_set_point,
-                            const.FUNCTION_UPDATE_CONFIG: robot_control.set_config,
-                            const.FUNCTION_UPDATE_PID: robot_control.update_pid_values,
-                            const.FUNCTION_REQUEST_CONFIG: robot_control.send_config,
-                            const.FUNCTION_REQUEST_PID: robot_control.send_pid_factors,
-                            const.FUNCTION_SET_COIL_INDEX: robot_control.on_set_coil_index,
-                            const.FUNCTION_CLEAN_ERRORS: robot_control.on_clean_errors,
-                        }
-                        get_function[const.PUB_MESSAGES.index(topic[i])](msg_data)
-
-        if robot_control.robot:
-            success = robot_control.update()
-
-            if previous_success != success:
-                # Reset objective if robot update was not successful.
-                robot_control.objective = RobotObjective.NONE
-                robot_control.send_objective_to_neuronavigation()
-
-                if connection_type == "ros":
-                    connection.update_robot_status(success)
-
-                elif connection_type == "server":
-                    # Send robot status to tms_robot_control via remote control.
-                    topic = "Robot to Neuronavigation: Update robot status"
-                    data = {"robot_status": success}
-                    remote_control.send_message(topic, data)
-
-            previous_success = success
-
-        time.sleep(robot_config["sleep"])
+            remote_control.close()
 
 
 if __name__ == "__main__":

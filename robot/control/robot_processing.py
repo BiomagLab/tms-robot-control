@@ -551,9 +551,7 @@ class TrackerProcessing:
 
         return head_left_right_versor
 
-    def compute_transformation_target_to_head(self, tracker, m_target):
-        head_pose_in_tracker_space = tracker.get_head_pose()
-
+    def compute_transformation_target_to_head(self, tracker, m_target, head_pose_in_tracker_space):
         target_pose_in_robot_space = tracker.transform_matrix_to_robot_space(m_target)
         head_pose_in_robot_space = tracker.transform_pose_to_robot_space(
             head_pose_in_tracker_space

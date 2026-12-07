@@ -33,6 +33,13 @@ class RobotPoseStorage:
         return self.robot_pose
 
 
+def tracker_pose_to_sxyz(pose):
+    # Keep the existing rzyx-to-sxyz conversion used by the calibrated controller.
+    pose = np.array(pose, copy=True)
+    pose[3], pose[5] = pose[5], pose[3]
+    return pose
+
+
 class Tracker:
     """
     Class to set/get tracker coordinates and do tracker-related transformations.
@@ -49,6 +56,7 @@ class Tracker:
         self.coil_visible = False
 
         self.head_pose = None
+        self.coil_pose = None
 
     def SetTrackerToRobotMatrix(self, m_tracker_to_robot):
         self.m_tracker_to_robot = m_tracker_to_robot
@@ -63,13 +71,8 @@ class Tracker:
         self.head_pose = poses[1]
         self.coil_pose = poses[2]
 
-        # XXX: The poses comes from neuronavigation using the 'rzyx' convention for interpreting Euler angles
-        #   (That is, the axis order is z, y, x, using rotating frame). Convert it to the 'sxyz' convention used in
-        #   this robot controller. The transformation below should not be the correct transformation, but it corresponds
-        #   to how rotating frame is implemented in euler_matrix function in transformations.py: by swapping the x- and
-        #   z-rotations.
-        self.head_pose[3], self.head_pose[5] = self.head_pose[5], self.head_pose[3]
-        self.coil_pose[3], self.coil_pose[5] = self.coil_pose[5], self.coil_pose[3]
+        self.head_pose[:] = tracker_pose_to_sxyz(self.head_pose)
+        self.coil_pose[:] = tracker_pose_to_sxyz(self.coil_pose)
 
     def get_head_pose(self):
         return self.head_pose

@@ -188,10 +188,20 @@ class RobotControl:
 
         print("Tracker fiducials set")
 
-    def on_set_target(self, data):
+    def on_set_target(self, data, tracker_data=None):
         if not self.robot:
             print("ERROR: Attempting to set target, but robot not initialized.")
             return
+
+        head_pose = self.tracker.get_head_pose()
+        if tracker_data is not None:
+            if not tracker_data:
+                print("Cannot set target: no tracker pose was available when requested")
+                return False
+            head_pose = coordinates.tracker_pose_to_sxyz(tracker_data["poses"][1])
+        if head_pose is None:
+            print("Cannot set target: head pose is unavailable")
+            return False
 
         self._reset_displacement_feedback()
         self.target_set = True
@@ -234,7 +244,7 @@ class RobotControl:
 
         self.m_target_to_head = (
             self.process_tracker.compute_transformation_target_to_head(
-                self.tracker, target
+                self.tracker, target, head_pose
             )
         )
 
@@ -276,14 +286,16 @@ class RobotControl:
         # Reselect the coil even when the latest tracker packet has not changed.
         self._last_applied_navigation_time.pop(const.UPDATE_TRACKER_POSES, None)
 
-    def on_create_point(self, data):
-        if self.create_calibration_point():
+    def on_create_point(self, data, tracker_data=None):
+        if self.create_calibration_point(tracker_data):
             if self.connection:
                 self.connection.robot_pose_collected(success=True)
             if self.remote_control:
                 topic = "Robot to Neuronavigation: Coordinates for the robot transformation matrix collected"
                 data = {}
                 self.remote_control.send_message(topic, data)
+        else:
+            return False
 
     def on_reset_robot_matrix(self, data):
         self._reset_displacement_feedback()
@@ -851,12 +863,20 @@ class RobotControl:
             self.robot_pose_storage.SetRobotPose([None] * 6)
         return success
 
-    def create_calibration_point(self):
+    def create_calibration_point(self, tracker_data=None):
         if self.robot_state_controller is None or self.robot_state_controller.operation_rejection():
             print("Cannot collect coordinates: robot state is not confirmed")
             return False
         coil_visible = self.tracker.coil_visible
         coil_pose = self.tracker.coil_pose
+        if tracker_data is not None:
+            if not tracker_data or not 0 <= self.coil_index < len(tracker_data["poses"]):
+                print("Cannot collect coordinates: requested coil pose is unavailable")
+                return False
+            coil_visible = tracker_data["visibilities"][self.coil_index]
+            coil_pose = coordinates.tracker_pose_to_sxyz(
+                tracker_data["poses"][self.coil_index]
+            )
 
         robot_pose = self.robot_pose_storage.GetRobotPose()
 

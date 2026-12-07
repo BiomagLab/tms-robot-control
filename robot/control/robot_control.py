@@ -72,7 +72,7 @@ class RobotControl:
         self.displacement_to_target = 6 * [0]
         self._displacement_stall_monitor = coordinates.CoordinateStallMonitor()
         self._stuck_displacement = False
-        self._applied_navigation = {}
+        self._last_applied_navigation_time = {}
         self.last_displacement_print_time = time.time()
 
         self.feedback_pressure_sensor = None
@@ -274,7 +274,7 @@ class RobotControl:
         self._reset_displacement_feedback()
         self.coil_index = data["coil_idx"]
         # Reselect the coil even when the latest tracker packet has not changed.
-        self._applied_navigation.pop(const.UPDATE_TRACKER_POSES, None)
+        self._last_applied_navigation_time.pop(const.UPDATE_TRACKER_POSES, None)
 
     def on_create_point(self, data):
         if self.create_calibration_point():
@@ -435,9 +435,9 @@ class RobotControl:
         self.update_navigation_variables(warning)
         return success
 
-    def apply_navigation_state(self, state):
-        for topic, (msg, received_at) in state.items():
-            if received_at <= self._applied_navigation.get(topic, -1):
+    def apply_navigation_updates(self, updates):
+        for topic, (msg, received_at) in updates.items():
+            if received_at <= self._last_applied_navigation_time.get(topic, -1):
                 continue
             if topic == const.UPDATE_TRACKER_POSES:
                 self.on_update_tracker_poses(msg["data"])
@@ -447,7 +447,7 @@ class RobotControl:
                 )
             elif topic == const.COIL_AT_TARGET:
                 self.on_coil_at_target(msg["data"])
-            self._applied_navigation[topic] = received_at
+            self._last_applied_navigation_time[topic] = received_at
 
     def check_navigation_safety(self):
         losses = self.remote_control.take_visibility_losses() if self.remote_control else ()
@@ -1393,10 +1393,10 @@ class RobotControl:
         safety_warning = self._handle_force_sensor_safety()
 
         if self.remote_control:
-            state = self.remote_control.get_state()
-            if state is None:
+            updates = self.remote_control.get_navigation_updates()
+            if updates is None:
                 return True
-            self.apply_navigation_state(state)
+            self.apply_navigation_updates(updates)
 
         if self.check_navigation_safety():
             return True

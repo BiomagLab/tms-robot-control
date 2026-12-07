@@ -22,7 +22,7 @@ from robot.control.robot_control import RobotControl, RobotObjective
 class ControlCommand:
     message: dict
     sequence: int
-    state: dict
+    navigation_updates: dict
 
 
 class RemoteControl:
@@ -30,7 +30,7 @@ class RemoteControl:
         # shortcut: command floods still need sender backpressure; navigation never enters these queues.
         self.__commands = deque()
         self.__stops = deque()
-        self.__state = {}
+        self.__navigation_updates = {}
         self.__sequence = 0
         self.__last_stop_sequence = 0
         self.__visibility_losses = set()
@@ -107,7 +107,7 @@ class RemoteControl:
 
             if topic in const.NAVIGATION_TOPICS:
                 # shortcut: receive times are local; matching acquisition frames needs source frame IDs.
-                self.__state[topic] = (msg, received_at)
+                self.__navigation_updates[topic] = (msg, received_at)
             else:
                 if topic == const.UNSET_TARGET or (
                     topic == const.SET_FREE_DRIVE and data.get("set") is True
@@ -126,15 +126,15 @@ class RemoteControl:
 
     def __enqueue_command(self, msg):
         self.__sequence += 1
-        command = ControlCommand(msg, self.__sequence, self.__state.copy())
+        command = ControlCommand(msg, self.__sequence, self.__navigation_updates.copy())
         if msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value:
             self.__stops.append(command)
             self.__last_stop_sequence = command.sequence
         else:
             self.__commands.append(command)
         if msg["topic"] in const.FEEDBACK_CONTEXT_TOPICS:
-            self.__state.pop(const.UPDATE_DISPLACEMENT_TO_TARGET, None)
-            self.__state.pop(const.COIL_AT_TARGET, None)
+            self.__navigation_updates.pop(const.UPDATE_DISPLACEMENT_TO_TARGET, None)
+            self.__navigation_updates.pop(const.COIL_AT_TARGET, None)
         self.__commands_ready.set()
 
     def __set_fault(self, reason, active):
@@ -196,14 +196,14 @@ class RemoteControl:
         with self.__lock:
             self.__enqueue_stop(reason)
 
-    def get_state(self):
+    def get_navigation_updates(self):
         with self.__lock:
             if self.__stops or self.__commands:
                 return None
-            state = self.__state.copy()
-            if const.UPDATE_TRACKER_POSES in state:
-                self.last_nav_update_time = state[const.UPDATE_TRACKER_POSES][1]
-            return state
+            updates = self.__navigation_updates.copy()
+            if const.UPDATE_TRACKER_POSES in updates:
+                self.last_nav_update_time = updates[const.UPDATE_TRACKER_POSES][1]
+            return updates
 
     def take_visibility_losses(self):
         with self.__lock:
@@ -404,7 +404,7 @@ def process_next_command(remote_control, robot_control, message_handlers):
     elif topic == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value:
         robot_control.on_stop(msg["data"])
     else:
-        robot_control.apply_navigation_state(command.state)
+        robot_control.apply_navigation_updates(command.navigation_updates)
         result = message_handlers[topic](msg["data"])
         if result is False:
             warning = f"Command failed: {topic}"

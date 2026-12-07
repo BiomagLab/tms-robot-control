@@ -263,6 +263,27 @@ class CollisionAvoidanceController:
             self._stop_latched or self.measurement_is_stale()
         )
 
+    def get_status(self) -> dict:
+        """Read the current field without advancing the movement filter."""
+        status = {
+            "distance_mm": None,
+            "repulsion_magnitude_mm_s": None,
+            "stage": CollisionStage.UNAVAILABLE.value,
+            "stop_requested": self.stop_requested(),
+        }
+        if not self.has_measurement or self.measurement_is_stale():
+            return status
+
+        result = self.field.compute(
+            self._measurement.distance, self._measurement.closing_speed
+        )
+        status.update(
+            distance_mm=float(self._measurement.distance),
+            repulsion_magnitude_mm_s=0.0 if self.stop_latched else float(result.magnitude),
+            stage=CollisionStage.STOP.value if self.stop_latched else result.stage.value,
+        )
+        return status
+
     def activate_monitoring(self):
         """Discard measurements that belong to a previous registration."""
         self._monitoring_enabled = True

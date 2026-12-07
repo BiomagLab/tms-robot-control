@@ -104,6 +104,7 @@ class RobotControl:
         self._collision_stop_commanded = False
         self._collision_repulsion_active = False
         self._collision_warning = None
+        self._last_collision_status_time = 0.0
 
         self.force_sensor = None
         self.pressure_sensor = None
@@ -675,6 +676,21 @@ class RobotControl:
             data = {"robot_warning": normalized}
             self.remote_control.send_message(topic, data)
         self.last_warning = normalized
+
+    def send_collision_status_to_neuronavigation(self):
+        if not self.remote_control:
+            return
+        now = time.monotonic()
+        if now - self._last_collision_status_time < 0.1:
+            return
+        status = self.collision_avoidance.get_status()
+        if status["distance_mm"] is None:
+            return
+        self.remote_control.send_message(
+            "Robot to Neuronavigation: Update coil collision status",
+            status,
+        )
+        self._last_collision_status_time = now
 
     def send_force_sensor_data_to_neuronavigation(self, feedback_pressure_sensor):
         # Check if feedback_sensor is NaN (handles both scalars and arrays)

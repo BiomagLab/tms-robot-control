@@ -347,6 +347,7 @@ def main(connection=None):
 
             previous_success = success
 
+        robot_control.send_collision_status_to_neuronavigation()
         time.sleep(robot_config["sleep"])
 
 

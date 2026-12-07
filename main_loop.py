@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+"""Receive messages in the socket thread; execute robot control in the main thread.
+
+Reception validates and buffers data. The main loop handles commands immediately,
+applies navigation, and runs robot I/O at the configured control rate.
+Only target and calibration commands keep the tracker poses seen on arrival.
+"""
+
 import asyncio
 import math
 import os
@@ -20,12 +27,24 @@ from robot.control.robot_control import RobotControl, RobotObjective
 
 @dataclass(frozen=True)
 class ControlCommand:
+    """Keep request order so a newer stop can cancel an older motion request."""
+
     message: dict
     sequence: int
+    # None means no capture is needed; {} means no tracker packet was available.
     tracker_data: dict | None
+
+    @property
+    def is_stop(self):
+        return (
+            self.message["topic"] == const.SET_OBJECTIVE
+            and self.message["data"].get("objective") == RobotObjective.NONE.value
+        )
 
 
 class RemoteControl:
+    """Validate and buffer socket messages without calling robot hardware."""
+
     def __init__(self, remote_host, robot_id=0):
         # shortcut: command floods still need sender backpressure; navigation never enters these queues.
         self.__commands = deque()
@@ -33,6 +52,7 @@ class RemoteControl:
         self.__navigation_updates = {}
         self.__sequence = 0
         self.__last_stop_sequence = 0
+        # A marker loss must survive a newer visible frame until main checks it.
         self.__visibility_losses = set()
         self.__faults = set()
         self.__stall_monitor = CoordinateStallMonitor()
@@ -51,7 +71,7 @@ class RemoteControl:
         self.__sio.on("restart_robot_main_loop", self.__on_restart_main_loop)
         self.__lock = Lock()
 
-        self.last_nav_update_time = time.monotonic()
+        self.last_tracker_update_time = time.monotonic()
 
     def __on_connect(self):
         print("Connected to {}".format(self.__remote_host))
@@ -74,46 +94,48 @@ class RemoteControl:
 
         received_at = time.monotonic()
         with self.__lock:
-            if topic == const.UPDATE_TRACKER_POSES:
-                poses = data.get("poses")
-                visibilities = data.get("visibilities")
-                valid = (
-                    isinstance(poses, list) and isinstance(visibilities, list)
-                    and len(poses) >= 3 and len(poses) == len(visibilities)
-                    and all(self.__valid_pose(pose) for pose in poses)
-                    and all(value in (True, False) for value in visibilities)
-                )
-                self.__set_fault("Invalid tracker coordinates", not valid)
-                if not valid:
-                    return
-                self.__visibility_losses.update(
-                    index for index, visible in enumerate(visibilities) if not visible
-                )
-            elif topic == const.UPDATE_DISPLACEMENT_TO_TARGET:
-                displacement = data.get("displacement")
-                valid = self.__valid_pose(displacement)
-                self.__set_fault("Invalid navigation displacement", not valid)
-                if not valid:
-                    return
-                self.__set_fault(
-                    "Coordinates from neuronavigation are frozen",
-                    self.__stall_monitor.update(displacement),
-                )
-            elif topic == const.COIL_AT_TARGET:
-                valid = data.get("state") in (True, False)
-                self.__set_fault("Invalid coil target status", not valid)
-                if not valid:
-                    return
-
             if topic in const.NAVIGATION_TOPICS:
-                # shortcut: receive times are local; matching acquisition frames needs source frame IDs.
-                self.__navigation_updates[topic] = (msg, received_at)
-            else:
-                if topic == const.UNSET_TARGET or (
-                    topic == const.SET_FREE_DRIVE and data.get("set") is True
-                ):
-                    self.__enqueue_stop("Stopping before " + topic, show_warning=False)
-                self.__enqueue_command(msg)
+                self.__receive_navigation(msg, received_at)
+                return
+            self.__enqueue_command(msg)
+
+    def __receive_navigation(self, msg, received_at):
+        """Reject invalid samples before replacing the latest navigation data."""
+        topic = msg["topic"]
+        data = msg["data"]
+        if topic == const.UPDATE_TRACKER_POSES:
+            poses = data.get("poses")
+            visibilities = data.get("visibilities")
+            valid = (
+                isinstance(poses, list) and isinstance(visibilities, list)
+                and len(poses) >= 3 and len(poses) == len(visibilities)
+                and all(self.__valid_pose(pose) for pose in poses)
+                and all(value in (True, False) for value in visibilities)
+            )
+            self.__set_fault("Invalid tracker coordinates", not valid)
+            if not valid:
+                return
+            self.__visibility_losses.update(
+                index for index, visible in enumerate(visibilities) if not visible
+            )
+        elif topic == const.UPDATE_DISPLACEMENT_TO_TARGET:
+            displacement = data.get("displacement")
+            valid = self.__valid_pose(displacement)
+            self.__set_fault("Invalid navigation displacement", not valid)
+            if not valid:
+                return
+            self.__set_fault(
+                "Coordinates from neuronavigation are frozen",
+                self.__stall_monitor.update(displacement),
+            )
+        elif topic == const.COIL_AT_TARGET:
+            valid = data.get("state") in (True, False)
+            self.__set_fault("Invalid coil target status", not valid)
+            if not valid:
+                return
+
+        # shortcut: receive times are local; matching acquisition frames needs source frame IDs.
+        self.__navigation_updates[topic] = (msg, received_at)
 
     @staticmethod
     def __valid_pose(pose):
@@ -125,23 +147,29 @@ class RemoteControl:
             return False
 
     def __enqueue_command(self, msg):
+        if msg["topic"] == const.UNSET_TARGET or (
+            msg["topic"] == const.SET_FREE_DRIVE and msg["data"].get("set") is True
+        ):
+            self.__enqueue_stop("Stopping before " + msg["topic"], show_warning=False)
         self.__sequence += 1
         tracker_data = None
-        if msg["topic"] in const.TRACKER_CAPTURE_TOPICS:
+        if msg["topic"] in const.TRACKER_CAPTURE_COMMANDS:
             tracker_update = self.__navigation_updates.get(const.UPDATE_TRACKER_POSES)
             tracker_data = tracker_update[0]["data"] if tracker_update else {}
         command = ControlCommand(msg, self.__sequence, tracker_data)
-        if msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value:
+        if command.is_stop:
             self.__stops.append(command)
             self.__last_stop_sequence = command.sequence
         else:
             self.__commands.append(command)
-        if msg["topic"] in const.FEEDBACK_CONTEXT_TOPICS:
+        # Feedback for the old target/coil must not be used after this command.
+        if msg["topic"] in const.FEEDBACK_RESET_COMMANDS:
             for topic in const.NAVIGATION_FEEDBACK_TOPICS:
                 self.__navigation_updates.pop(topic, None)
         self.__commands_ready.set()
 
     def __set_fault(self, reason, active):
+        """Request one stop per active fault and block new automatic motion."""
         if active and reason not in self.__faults:
             self.__faults.add(reason)
             self.__enqueue_stop(reason)
@@ -187,7 +215,7 @@ class RemoteControl:
 
     def command_rejection(self, command):
         msg = command.message
-        automatic_motion = msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") != RobotObjective.NONE.value
+        automatic_motion = msg["topic"] == const.SET_OBJECTIVE and not command.is_stop
         enables_freedrive = msg["topic"] == const.SET_FREE_DRIVE and msg["data"].get("set") is True
         with self.__lock:
             if (automatic_motion or enables_freedrive) and command.sequence < self.__last_stop_sequence:
@@ -200,15 +228,19 @@ class RemoteControl:
         with self.__lock:
             self.__enqueue_stop(reason)
 
-    def get_navigation_updates(self):
+    def take_navigation_updates(self):
+        """Keep current poses available; consume feedback once commands finish."""
         with self.__lock:
+            # Retained poses let a coil change take effect without another camera frame.
             updates = self.__navigation_updates.copy()
-            # Pending commands must finish changing context before feedback is applied.
-            if self.__stops or self.__commands:
-                for topic in const.NAVIGATION_FEEDBACK_TOPICS:
+            for topic in const.NAVIGATION_FEEDBACK_TOPICS:
+                if self.__stops or self.__commands:
+                    # A queued command may still change the target or calibration.
                     updates.pop(topic, None)
+                else:
+                    self.__navigation_updates.pop(topic, None)
             if const.UPDATE_TRACKER_POSES in updates:
-                self.last_nav_update_time = updates[const.UPDATE_TRACKER_POSES][1]
+                self.last_tracker_update_time = updates[const.UPDATE_TRACKER_POSES][1]
             return updates
 
     def take_visibility_losses(self):
@@ -220,8 +252,8 @@ class RemoteControl:
     def wait_for_commands(self, timeout):
         self.__commands_ready.wait(timeout)
 
-    def get_time_since_last_update(self):
-        return time.monotonic() - self.last_nav_update_time
+    def get_time_since_last_tracker_update(self):
+        return time.monotonic() - self.last_tracker_update_time
 
     def connect(self):
         self.__thread = Thread(target=self.__run_transport, name="navigation-io", daemon=True)
@@ -397,6 +429,7 @@ def get_config():
 
 
 def process_next_command(remote_control, robot_control, message_handlers):
+    """Run one request; stops take priority and captured poses belong to this request."""
     command = remote_control.peek_command()
     if command is None:
         return
@@ -407,7 +440,7 @@ def process_next_command(remote_control, robot_control, message_handlers):
     if rejection:
         print(f"{rejection}: {topic}")
         robot_control.send_warning_to_neuronavigation(rejection)
-    elif topic == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value:
+    elif command.is_stop:
         robot_control.on_stop(msg["data"])
     else:
         if command.tracker_data is not None:
@@ -505,12 +538,15 @@ def main(connection=None):
     try:
         while True:
             if connection_type == "server":
+                # Stops and brief marker losses must not wait for a control deadline.
                 robot_control.check_navigation_safety()
                 process_next_command(remote_control, robot_control, message_handlers)
+                # A coil-selection command must affect the poses used in this cycle.
                 robot_control.apply_navigation_updates(
-                    remote_control.get_navigation_updates()
+                    remote_control.take_navigation_updates()
                 )
 
+            # Keep robot I/O at its configured rate, even during message bursts.
             remaining = next_cycle - time.monotonic()
             if remaining > 0:
                 if connection_type == "server":

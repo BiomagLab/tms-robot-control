@@ -193,6 +193,7 @@ REQUEST_PID = "Dashboard to Robot: Request pid factors"
 SET_COIL_INDEX = "Neuronavigation to Robot: Set coil index"
 CLEAN_ERRORS = "Neuronavigation to Robot: Reset errors"
 
+# Feedback is consumed once; tracker poses stay available across control cycles.
 NAVIGATION_FEEDBACK_TOPICS = (
     UPDATE_DISPLACEMENT_TO_TARGET,
     COIL_AT_TARGET,
@@ -201,10 +202,10 @@ NAVIGATION_FEEDBACK_TOPICS = (
 NAVIGATION_TOPICS = (UPDATE_TRACKER_POSES, *NAVIGATION_FEEDBACK_TOPICS)
 
 # Commands that use the tracker poses available when the request arrived.
-TRACKER_CAPTURE_TOPICS = (SET_TARGET, COLLECT_COORDINATES_TO_ROBOT_MATRIX)
+TRACKER_CAPTURE_COMMANDS = (SET_TARGET, COLLECT_COORDINATES_TO_ROBOT_MATRIX)
 
-# Commands that invalidate feedback from the previous navigation context.
-FEEDBACK_CONTEXT_TOPICS = (
+# Old displacement/target status cannot be reused after these commands.
+FEEDBACK_RESET_COMMANDS = (
     SET_TARGET,
     UNSET_TARGET,
     SET_OBJECTIVE,
@@ -217,8 +218,8 @@ FEEDBACK_CONTEXT_TOPICS = (
 
 PUB_MESSAGES = {
     *NAVIGATION_TOPICS,
-    *FEEDBACK_CONTEXT_TOPICS,
-    *TRACKER_CAPTURE_TOPICS,
+    *FEEDBACK_RESET_COMMANDS,
+    *TRACKER_CAPTURE_COMMANDS,
     CONNECT_TO_ROBOT,
     SET_FREE_DRIVE,
     CHECK_CONNECTION,

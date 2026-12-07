@@ -72,7 +72,6 @@ class RobotControl:
         self.displacement_to_target = 6 * [0]
         self._displacement_stall_monitor = coordinates.CoordinateStallMonitor()
         self._stuck_displacement = False
-        self._last_applied_navigation_updates = {}
         self.last_displacement_print_time = time.time()
 
         self.feedback_pressure_sensor = None
@@ -283,8 +282,6 @@ class RobotControl:
     def on_set_coil_index(self, data):
         self._reset_displacement_feedback()
         self.coil_index = data["coil_idx"]
-        # Reselect the coil even when the latest tracker packet has not changed.
-        self._last_applied_navigation_updates.pop(const.UPDATE_TRACKER_POSES, None)
 
     def on_create_point(self, data, tracker_data=None):
         if self.create_calibration_point(tracker_data):
@@ -448,11 +445,8 @@ class RobotControl:
         return success
 
     def apply_navigation_updates(self, updates):
-        for topic, update in updates.items():
-            # Different packets can share a timestamp on a coarse-resolution clock.
-            if update is self._last_applied_navigation_updates.get(topic):
-                continue
-            msg, received_at = update
+        """Refresh tracker selection and apply each newly consumed feedback sample."""
+        for topic, (msg, received_at) in updates.items():
             if topic == const.UPDATE_TRACKER_POSES:
                 self.on_update_tracker_poses(msg["data"])
             elif topic == const.UPDATE_DISPLACEMENT_TO_TARGET:
@@ -461,7 +455,6 @@ class RobotControl:
                 )
             elif topic == const.COIL_AT_TARGET:
                 self.on_coil_at_target(msg["data"])
-            self._last_applied_navigation_updates[topic] = update
 
     def check_navigation_safety(self):
         losses = self.remote_control.take_visibility_losses() if self.remote_control else ()
@@ -1373,6 +1366,7 @@ class RobotControl:
                 self.send_force_stability_to_neuronavigation(self.z_offset)
 
     def update(self):
+        """Advance hardware status and motion; pending commands block new movements."""
         # Check if the robot is connected.
         if not self.robot.is_connected():
             if self.remote_control and self.remote_control.peek_command() is not None:
@@ -1419,7 +1413,7 @@ class RobotControl:
         if self.remote_control and self.objective == RobotObjective.TRACK_TARGET:
             now = time.monotonic()
             if (
-                self.remote_control.get_time_since_last_update() > const.MAX_NAVIGATION_UPDATE_GAP_SECONDS
+                self.remote_control.get_time_since_last_tracker_update() > const.MAX_NAVIGATION_UPDATE_GAP_SECONDS
                 or (
                     self.last_displacement_update_time is not None
                     and now - self.last_displacement_update_time > 0.3

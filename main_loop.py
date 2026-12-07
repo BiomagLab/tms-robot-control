@@ -26,22 +26,6 @@ class ControlCommand:
 
 
 class RemoteControl:
-    NAVIGATION_TOPICS = (
-        const.UPDATE_TRACKER_POSES,
-        const.UPDATE_DISPLACEMENT_TO_TARGET,
-        const.COIL_AT_TARGET,
-    )
-    FEEDBACK_CONTEXT_TOPICS = (
-        const.SET_TARGET,
-        const.UNSET_TARGET,
-        const.SET_OBJECTIVE,
-        const.SET_COIL_INDEX,
-        const.SET_TRACKER_FIDUCIALS,
-        const.RESET_ROBOT_MATRIX,
-        const.ROBOT_MATRIX_ESTIMATION,
-        const.SET_ROBOT_TRANSFORMATION_MATRIX,
-    )
-
     def __init__(self, remote_host, robot_id=0):
         # shortcut: command floods still need sender backpressure; navigation never enters these queues.
         self.__commands = deque()
@@ -121,7 +105,7 @@ class RemoteControl:
                 if not valid:
                     return
 
-            if topic in self.NAVIGATION_TOPICS:
+            if topic in const.NAVIGATION_TOPICS:
                 # shortcut: receive times are local; matching acquisition frames needs source frame IDs.
                 self.__state[topic] = (msg, received_at)
             else:
@@ -148,7 +132,7 @@ class RemoteControl:
             self.__last_stop_sequence = command.sequence
         else:
             self.__commands.append(command)
-        if msg["topic"] in self.FEEDBACK_CONTEXT_TOPICS:
+        if msg["topic"] in const.FEEDBACK_CONTEXT_TOPICS:
             self.__state.pop(const.UPDATE_DISPLACEMENT_TO_TARGET, None)
             self.__state.pop(const.COIL_AT_TARGET, None)
         self.__commands_ready.set()

@@ -22,7 +22,7 @@ from robot.control.robot_control import RobotControl, RobotObjective
 class ControlCommand:
     message: dict
     sequence: int
-    navigation_updates: dict
+    tracker_data: dict | None
 
 
 class RemoteControl:
@@ -126,15 +126,19 @@ class RemoteControl:
 
     def __enqueue_command(self, msg):
         self.__sequence += 1
-        command = ControlCommand(msg, self.__sequence, self.__navigation_updates.copy())
+        tracker_data = None
+        if msg["topic"] in const.TRACKER_CAPTURE_TOPICS:
+            tracker_update = self.__navigation_updates.get(const.UPDATE_TRACKER_POSES)
+            tracker_data = tracker_update[0]["data"] if tracker_update else {}
+        command = ControlCommand(msg, self.__sequence, tracker_data)
         if msg["topic"] == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value:
             self.__stops.append(command)
             self.__last_stop_sequence = command.sequence
         else:
             self.__commands.append(command)
         if msg["topic"] in const.FEEDBACK_CONTEXT_TOPICS:
-            self.__navigation_updates.pop(const.UPDATE_DISPLACEMENT_TO_TARGET, None)
-            self.__navigation_updates.pop(const.COIL_AT_TARGET, None)
+            for topic in const.NAVIGATION_FEEDBACK_TOPICS:
+                self.__navigation_updates.pop(topic, None)
         self.__commands_ready.set()
 
     def __set_fault(self, reason, active):
@@ -198,9 +202,11 @@ class RemoteControl:
 
     def get_navigation_updates(self):
         with self.__lock:
-            if self.__stops or self.__commands:
-                return None
             updates = self.__navigation_updates.copy()
+            # Pending commands must finish changing context before feedback is applied.
+            if self.__stops or self.__commands:
+                for topic in const.NAVIGATION_FEEDBACK_TOPICS:
+                    updates.pop(topic, None)
             if const.UPDATE_TRACKER_POSES in updates:
                 self.last_nav_update_time = updates[const.UPDATE_TRACKER_POSES][1]
             return updates
@@ -404,8 +410,10 @@ def process_next_command(remote_control, robot_control, message_handlers):
     elif topic == const.SET_OBJECTIVE and msg["data"].get("objective") == RobotObjective.NONE.value:
         robot_control.on_stop(msg["data"])
     else:
-        robot_control.apply_navigation_updates(command.navigation_updates)
-        result = message_handlers[topic](msg["data"])
+        if command.tracker_data is not None:
+            result = message_handlers[topic](msg["data"], tracker_data=command.tracker_data)
+        else:
+            result = message_handlers[topic](msg["data"])
         if result is False:
             warning = f"Command failed: {topic}"
             print(warning)
@@ -499,6 +507,9 @@ def main(connection=None):
             if connection_type == "server":
                 robot_control.check_navigation_safety()
                 process_next_command(remote_control, robot_control, message_handlers)
+                robot_control.apply_navigation_updates(
+                    remote_control.get_navigation_updates()
+                )
 
             remaining = next_cycle - time.monotonic()
             if remaining > 0:

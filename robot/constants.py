@@ -193,11 +193,15 @@ REQUEST_PID = "Dashboard to Robot: Request pid factors"
 SET_COIL_INDEX = "Neuronavigation to Robot: Set coil index"
 CLEAN_ERRORS = "Neuronavigation to Robot: Reset errors"
 
-NAVIGATION_TOPICS = (
-    UPDATE_TRACKER_POSES,
+NAVIGATION_FEEDBACK_TOPICS = (
     UPDATE_DISPLACEMENT_TO_TARGET,
     COIL_AT_TARGET,
 )
+
+NAVIGATION_TOPICS = (UPDATE_TRACKER_POSES, *NAVIGATION_FEEDBACK_TOPICS)
+
+# Commands that use the tracker poses available when the request arrived.
+TRACKER_CAPTURE_TOPICS = (SET_TARGET, COLLECT_COORDINATES_TO_ROBOT_MATRIX)
 
 # Commands that invalidate feedback from the previous navigation context.
 FEEDBACK_CONTEXT_TOPICS = (
@@ -211,11 +215,11 @@ FEEDBACK_CONTEXT_TOPICS = (
     SET_ROBOT_TRANSFORMATION_MATRIX,
 )
 
-PUB_MESSAGES = [
+PUB_MESSAGES = {
     *NAVIGATION_TOPICS,
     *FEEDBACK_CONTEXT_TOPICS,
+    *TRACKER_CAPTURE_TOPICS,
     CONNECT_TO_ROBOT,
-    COLLECT_COORDINATES_TO_ROBOT_MATRIX,
     SET_FREE_DRIVE,
     CHECK_CONNECTION,
     SET_PRESSURE_SET_POINT,
@@ -224,7 +228,7 @@ PUB_MESSAGES = [
     REQUEST_CONFIG,
     REQUEST_PID,
     CLEAN_ERRORS,
-]
+}
 
 # Topics accepted for any robot when robot_id is -1.
 PUB_MESSAGES_WL = [UPDATE_TRACKER_POSES]

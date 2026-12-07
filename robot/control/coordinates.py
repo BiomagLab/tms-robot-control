@@ -34,7 +34,7 @@ class RobotPoseStorage:
 
 
 def tracker_pose_to_sxyz(pose):
-    # Keep the existing rzyx-to-sxyz conversion used by the calibrated controller.
+    # Preserve the controller's existing rzyx-to-sxyz Euler axis swap.
     pose = np.array(pose, copy=True)
     pose[3], pose[5] = pose[5], pose[3]
     return pose

@@ -72,7 +72,7 @@ class RobotControl:
         self.displacement_to_target = 6 * [0]
         self._displacement_stall_monitor = coordinates.CoordinateStallMonitor()
         self._stuck_displacement = False
-        self._last_applied_navigation_time = {}
+        self._last_applied_navigation_updates = {}
         self.last_displacement_print_time = time.time()
 
         self.feedback_pressure_sensor = None
@@ -284,7 +284,7 @@ class RobotControl:
         self._reset_displacement_feedback()
         self.coil_index = data["coil_idx"]
         # Reselect the coil even when the latest tracker packet has not changed.
-        self._last_applied_navigation_time.pop(const.UPDATE_TRACKER_POSES, None)
+        self._last_applied_navigation_updates.pop(const.UPDATE_TRACKER_POSES, None)
 
     def on_create_point(self, data, tracker_data=None):
         if self.create_calibration_point(tracker_data):
@@ -448,9 +448,11 @@ class RobotControl:
         return success
 
     def apply_navigation_updates(self, updates):
-        for topic, (msg, received_at) in updates.items():
-            if received_at <= self._last_applied_navigation_time.get(topic, -1):
+        for topic, update in updates.items():
+            # Different packets can share a timestamp on a coarse-resolution clock.
+            if update is self._last_applied_navigation_updates.get(topic):
                 continue
+            msg, received_at = update
             if topic == const.UPDATE_TRACKER_POSES:
                 self.on_update_tracker_poses(msg["data"])
             elif topic == const.UPDATE_DISPLACEMENT_TO_TARGET:
@@ -459,7 +461,7 @@ class RobotControl:
                 )
             elif topic == const.COIL_AT_TARGET:
                 self.on_coil_at_target(msg["data"])
-            self._last_applied_navigation_time[topic] = received_at
+            self._last_applied_navigation_updates[topic] = update
 
     def check_navigation_safety(self):
         losses = self.remote_control.take_visibility_losses() if self.remote_control else ()
@@ -1411,12 +1413,6 @@ class RobotControl:
             return True
         # Force sensor acts only as a safety feature: stop and move up if any axis exceeds threshold.
         safety_warning = self._handle_force_sensor_safety()
-
-        if self.remote_control:
-            updates = self.remote_control.get_navigation_updates()
-            if updates is None:
-                return True
-            self.apply_navigation_updates(updates)
 
         if self.check_navigation_safety():
             return True

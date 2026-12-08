@@ -6,6 +6,8 @@ import numpy as np
 import serial
 import serial.tools.list_ports
 
+import robot.constants as const
+
 
 class BufferedPressureSensorReader:
     def __init__(self, config, baudrate=115200, buffer_size=100, reconnect_interval=1, sample_interval=0.0):
@@ -23,9 +25,10 @@ class BufferedPressureSensorReader:
         self.started = False  # Flag: has valid data been received
         self.serial = None
 
-        self._last_z_offset_sent = 0
+        self._last_z_offset_sent = None
         self._last_force_sent = 0
         self._last_invalid_data_log_time = 0.0
+        self._last_sample_time = None
 
         # Start background thread
         self.thread = threading.Thread(target=self._serial_loop, daemon=True)
@@ -60,15 +63,22 @@ class BufferedPressureSensorReader:
                         value = (
                             -float(line) / 10
                         )  # Rescale to match the force and torque sensor.
-                        if not self.started and not self._is_valid(value):
+                        if not self._is_valid(value):
+                            self.clear_buffer(invalidate=True)
                             now = time.time()
                             if now - self._last_invalid_data_log_time >= 1.0:
                                 print("[i] Waiting for valid pressure data...")
                                 self._last_invalid_data_log_time = now
-                            continue  # Ignore invalid/NaN at startup
+                            continue
 
                         with self.lock:
+                            if (
+                                self._last_sample_time is None
+                                or time.monotonic() - self._last_sample_time > const.PRESSURE_SENSOR_MAX_AGE_SECONDS
+                            ):
+                                self.buffer.clear()
                             self.buffer.append(value)
+                            self._last_sample_time = time.monotonic()
                         if not self.started:
                             self.started = True
                             print("[✓] Pressure data started.")
@@ -77,6 +87,7 @@ class BufferedPressureSensorReader:
                             time.sleep(self.sample_interval)
 
                     except ValueError:
+                        self.clear_buffer(invalidate=True)
                         print(f"[!] Invalid float: {line}")
             except serial.SerialException as e:
                 print(f"[!] Serial error: {e}. Attempting reconnect.")
@@ -105,6 +116,8 @@ class BufferedPressureSensorReader:
 
     def _disconnect(self):
         self.ready = False
+        self.started = False
+        self.clear_buffer(invalidate=True)
         try:
             if self.serial and self.serial.is_open:
                 self.serial.close()
@@ -127,7 +140,23 @@ class BufferedPressureSensorReader:
 
     def get_latest_value(self):
         with self.lock:
+            if (
+                not self.ready
+                or self._last_sample_time is None
+                or time.monotonic() - self._last_sample_time > const.PRESSURE_SENSOR_MAX_AGE_SECONDS
+            ):
+                return None
             return self.buffer[-1] if self.buffer else None
+
+    def clear_buffer(self, invalidate=False):
+        with self.lock:
+            latest = self.buffer[-1] if self.buffer and not invalidate else None
+            self.buffer.clear()
+            if latest is not None:
+                self.buffer.append(latest)
+            if invalidate:
+                self._last_sample_time = None
+            self._last_z_offset_sent = None
 
     def get_buffer(self):
         with self.lock:
@@ -159,6 +188,9 @@ class BufferedPressureSensorReader:
         - bool: True if the average force is within threshold of the setpoint, False otherwise
         """
         force_buffer = self.get_buffer()
+        if self.get_latest_value() is None or not force_buffer:
+            return False
+        threshold = min(threshold, abs(force_setpoint) * const.PRESSURE_STABILITY_TOLERANCE_RATIO)
         avg_force = np.mean(force_buffer, axis=0)
         return abs(avg_force - force_setpoint) <= threshold
 
@@ -190,8 +222,15 @@ class BufferedPressureSensorReader:
             bool: True if force is stable and z_offset differs enough from the last sent value.
         """
         buffer = self.get_buffer()
-        if not buffer or len(buffer) < min_samples:
+        if self.get_latest_value() is None or not buffer or len(buffer) < min_samples:
             return False
+        if not np.isfinite(force_setpoint) or force_setpoint >= 0:
+            return False
+
+        setpoint_tolerance = min(
+            setpoint_tolerance,
+            abs(force_setpoint) * const.PRESSURE_STABILITY_TOLERANCE_RATIO,
+        )
 
         recent = buffer[-window_size:] if len(buffer) > window_size else buffer
 
@@ -207,7 +246,7 @@ class BufferedPressureSensorReader:
 
         force_near_setpoint = abs(mean_val - force_setpoint) <= setpoint_tolerance
         force_stable = std_dev < threshold_std
-        z_offset_changed = not np.isclose(
+        z_offset_changed = self._last_z_offset_sent is None or not np.isclose(
             self._last_z_offset_sent, z_offset, atol=z_offset_tolerance
         )  # Avoid sending the same value repeatedly
 

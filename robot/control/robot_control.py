@@ -160,7 +160,7 @@ class RobotControl:
         self._pressure_pid_done_for_current_target = False
         self._set_pressure_pid_active(True)
         if hasattr(self, "pressure_sensor") and self.pressure_sensor:
-            self.pressure_sensor.buffer.clear()
+            self.pressure_sensor.clear_buffer()
 
     def on_set_tracker_fiducials(self, data):
         # TODO: This shouldn't call the constructor again but instead a separate reset method.
@@ -1273,7 +1273,7 @@ class RobotControl:
                     self._pressure_pid_done_for_current_target = False
                     self._set_pressure_pid_active(True)
                     if self.pressure_sensor:
-                        self.pressure_sensor.buffer.clear()
+                        self.pressure_sensor.clear_buffer()
 
     def update_navigation_variables(self, warning):
         now = time.time()

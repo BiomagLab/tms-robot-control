@@ -139,14 +139,19 @@ class BufferedPressureSensorReader:
             return False
 
     def get_latest_value(self):
+        return self.get_latest_sample()[0]
+
+    def get_latest_sample(self):
         with self.lock:
             if (
                 not self.ready
                 or self._last_sample_time is None
                 or time.monotonic() - self._last_sample_time > const.PRESSURE_SENSOR_MAX_AGE_SECONDS
             ):
-                return None
-            return self.buffer[-1] if self.buffer else None
+                return None, None
+            if not self.buffer:
+                return None, None
+            return self.buffer[-1], self._last_sample_time
 
     def clear_buffer(self, invalidate=False):
         with self.lock:

@@ -178,55 +178,66 @@ ROBOT_CONFIG = {
     },
 }
 
-# Publisher messages from invesalius to any robot
-# It's important these message to be in the PUB_MESSAGES list too
-PUB_MESSAGES_WL = [
-    "From Neuronavigation: Update tracker poses",
-]
+# Publisher message topics from InVesalius.
+CONNECT_TO_ROBOT = "Neuronavigation to Robot: Connect to robot"
+SET_TARGET = "Neuronavigation to Robot: Set target"
+UNSET_TARGET = "Neuronavigation to Robot: Unset target"
+SET_TRACKER_FIDUCIALS = "Neuronavigation to Robot: Set tracker fiducials"
+UPDATE_TRACKER_POSES = "From Neuronavigation: Update tracker poses"
+COLLECT_COORDINATES_TO_ROBOT_MATRIX = "Neuronavigation to Robot: Collect coordinates for the robot transformation matrix"
+RESET_ROBOT_MATRIX = "Neuronavigation to Robot: Reset coordinates collection for the robot transformation matrix"
+ROBOT_MATRIX_ESTIMATION = "Neuronavigation to Robot: Estimate robot transformation matrix"
+SET_ROBOT_TRANSFORMATION_MATRIX = "Neuronavigation to Robot: Set robot transformation matrix"
+COIL_AT_TARGET = "From Neuronavigation: Coil at target"
+UPDATE_DISPLACEMENT_TO_TARGET = "Neuronavigation to Robot: Update displacement to target"
+SET_OBJECTIVE = "Neuronavigation to Robot: Set objective"
+SET_FREE_DRIVE = "Neuronavigation to Robot: Set free drive"
+CHECK_CONNECTION = "Neuronavigation to Robot: Check connection robot"
+SET_PRESSURE_SET_POINT = "Neuronavigation to Robot: Pressure set point"
+UPDATE_CONFIG = "Neuronavigation to Robot: Update config"
+UPDATE_PID = "Neuronavigation to Robot: Update robot control pid factors"
+REQUEST_CONFIG = "Neuronavigation to Robot: Request config"
+REQUEST_PID = "Dashboard to Robot: Request pid factors"
+SET_COIL_INDEX = "Neuronavigation to Robot: Set coil index"
+CLEAN_ERRORS = "Neuronavigation to Robot: Reset errors"
 
-# Publisher messages from invesalius
-PUB_MESSAGES = [
-    "Neuronavigation to Robot: Connect to robot",
-    "Neuronavigation to Robot: Set target",
-    "Neuronavigation to Robot: Unset target",
-    "Neuronavigation to Robot: Set tracker fiducials",
-    "From Neuronavigation: Update tracker poses",
-    "Neuronavigation to Robot: Collect coordinates for the robot transformation matrix",
-    "Neuronavigation to Robot: Reset coordinates collection for the robot transformation matrix",
-    "Neuronavigation to Robot: Estimate robot transformation matrix",
-    "Neuronavigation to Robot: Set robot transformation matrix",
-    "From Neuronavigation: Coil at target",
-    "Neuronavigation to Robot: Update displacement to target",
-    "Neuronavigation to Robot: Set objective",
-    "Neuronavigation to Robot: Set free drive",
-    "Neuronavigation to Robot: Check connection robot",
-    "Neuronavigation to Robot: Pressure set point",
-    "Neuronavigation to Robot: Update config",
-    "Neuronavigation to Robot: Update robot control pid factors",
-    "Neuronavigation to Robot: Request config",
-    "Dashboard to Robot: Request pid factors",
-    "Neuronavigation to Robot: Set coil index",
-    "Neuronavigation to Robot: Reset errors"
-]
+# Feedback is consumed once; tracker poses stay available across control cycles.
+NAVIGATION_FEEDBACK_TOPICS = (
+    UPDATE_DISPLACEMENT_TO_TARGET,
+    COIL_AT_TARGET,
+)
 
-FUNCTION_CONNECT_TO_ROBOT = 0
-FUNCTION_SET_TARGET = 1
-FUNCTION_UNSET_TARGET = 2
-FUNCTION_SET_TRACKER_FIDUCIALS = 3
-FUNCTION_UPDATE_TRACKER_POSES = 4
-FUNCTION_COLLECT_COORDINATES_TO_ROBOT_MATRIX = 5
-FUNCTION_RESET_ROBOT_MATRIX = 6
-FUNCTION_ROBOT_MATRIX_ESTIMATION = 7
-FUNCTION_SET_ROBOT_TRANSFORMATION_MATRIX = 8
-FUNCTION_COIL_AT_TARGET = 9
-FUNCTION_UPDATE_DISPLACEMENT_TO_TARGET = 10
-FUNCTION_SET_OBJECTIVE = 11
-FUNCTION_SET_FREE_DRIVE = 12
-FUNCTION_CHECK_CONNECTION = 13
-FUNCTION_SET_PRESSURE_SET_POINT = 14
-FUNCTION_UPDATE_CONFIG = 15
-FUNCTION_UPDATE_PID = 16
-FUNCTION_REQUEST_CONFIG = 17
-FUNCTION_REQUEST_PID = 18
-FUNCTION_SET_COIL_INDEX = 19
-FUNCTION_CLEAN_ERRORS = 20
+NAVIGATION_TOPICS = (UPDATE_TRACKER_POSES, *NAVIGATION_FEEDBACK_TOPICS)
+
+# Commands that use the tracker poses available when the request arrived.
+TRACKER_CAPTURE_COMMANDS = (SET_TARGET, COLLECT_COORDINATES_TO_ROBOT_MATRIX)
+
+# Old displacement/target status cannot be reused after these commands.
+FEEDBACK_RESET_COMMANDS = (
+    SET_TARGET,
+    UNSET_TARGET,
+    SET_OBJECTIVE,
+    SET_COIL_INDEX,
+    SET_TRACKER_FIDUCIALS,
+    RESET_ROBOT_MATRIX,
+    ROBOT_MATRIX_ESTIMATION,
+    SET_ROBOT_TRANSFORMATION_MATRIX,
+)
+
+PUB_MESSAGES = {
+    *NAVIGATION_TOPICS,
+    *FEEDBACK_RESET_COMMANDS,
+    *TRACKER_CAPTURE_COMMANDS,
+    CONNECT_TO_ROBOT,
+    SET_FREE_DRIVE,
+    CHECK_CONNECTION,
+    SET_PRESSURE_SET_POINT,
+    UPDATE_CONFIG,
+    UPDATE_PID,
+    REQUEST_CONFIG,
+    REQUEST_PID,
+    CLEAN_ERRORS,
+}
+
+# Topics accepted for any robot when robot_id is -1.
+PUB_MESSAGES_WL = [UPDATE_TRACKER_POSES]

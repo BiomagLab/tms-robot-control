@@ -15,7 +15,7 @@ dependencies:
     - pyserial
     - python-dotenv
     - pymodbus>=3.6,<4
-    - python-socketio==5.11.3
+    - python-socketio[asyncio_client]==5.11.3
     - uvicorn[standard]==0.30.1
     - websocket-client
     - websockets

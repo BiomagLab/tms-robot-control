@@ -95,9 +95,6 @@ class ElfinConnection:
             self.connected = False
             return False, None
 
-        if verbose:
-            print("Done.")
-
         # Process the response.
         command = response[0]
         status = response[1]
@@ -115,6 +112,9 @@ class ElfinConnection:
         else:
             print("Unknown status")
             success = False
+
+        if verbose and success:
+            print("Done.")
 
         # XXX: Params returned by Elfin start from element 2 if the command was
         #   successful, otherwise element 2 is reserved for the error code. It would

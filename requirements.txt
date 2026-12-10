@@ -1,4 +1,4 @@
-python-socketio>=5.11.3,<6
+python-socketio[asyncio_client]>=5.11.3,<6
 uvicorn>=0.30,<1
 nest-asyncio>=1.6,<2
 requests>=2.33,<3

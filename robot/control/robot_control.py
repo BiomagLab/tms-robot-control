@@ -1224,8 +1224,9 @@ class RobotControl:
 
         # Check if the robot is already in the target position and not enough time has passed since the last tuning.
         if self.target_reached and not is_time_to_tune and force_ok:
-            # Return True if the robot is already in the target position; the return value is used to indicate
-            # that the robot is in a good state.
+            if not self.robot.pause_tracking():
+                self.stop_robot()
+                return False, "Could not pause robot tracking"
             return True, ""
 
         self.last_tuning_time = time.time()
@@ -1273,6 +1274,8 @@ class RobotControl:
         )
 
         if not success:
+            if not self.robot.pause_tracking():
+                self.stop_robot()
             warning = "Error: Could not move the robot"
             print(warning)
 
@@ -1347,7 +1350,7 @@ class RobotControl:
 
     def handle_objective_none(self):
         if self.robot_state_controller.get_state() != RobotState.MOVING:
-            return True
+            return self.robot.pause_tracking() or self.stop_robot()
 
         print("No objective set, stopping the robot")
 

@@ -4,6 +4,18 @@ import robot.control.robot_processing as robot_process
 import robot.transformations as tr
 
 
+class CoordinateStallMonitor:
+    def __init__(self):
+        self.previous = None
+        self.count = 0
+
+    def update(self, coordinates):
+        same = self.previous is not None and np.array_equal(coordinates, self.previous)
+        self.count = min(self.count + 1, 20) if same else 1
+        self.previous = coordinates.copy()
+        return self.count == 20
+
+
 class RobotPoseStorage:
     """
     Class to set/send robot pose.
@@ -19,6 +31,13 @@ class RobotPoseStorage:
 
     def GetRobotPose(self):
         return self.robot_pose
+
+
+def tracker_pose_to_sxyz(pose):
+    # Preserve the controller's existing rzyx-to-sxyz Euler axis swap.
+    pose = np.array(pose, copy=True)
+    pose[3], pose[5] = pose[5], pose[3]
+    return pose
 
 
 class Tracker:
@@ -37,6 +56,7 @@ class Tracker:
         self.coil_visible = False
 
         self.head_pose = None
+        self.coil_pose = None
 
     def SetTrackerToRobotMatrix(self, m_tracker_to_robot):
         self.m_tracker_to_robot = m_tracker_to_robot
@@ -51,13 +71,8 @@ class Tracker:
         self.head_pose = poses[1]
         self.coil_pose = poses[2]
 
-        # XXX: The poses comes from neuronavigation using the 'rzyx' convention for interpreting Euler angles
-        #   (That is, the axis order is z, y, x, using rotating frame). Convert it to the 'sxyz' convention used in
-        #   this robot controller. The transformation below should not be the correct transformation, but it corresponds
-        #   to how rotating frame is implemented in euler_matrix function in transformations.py: by swapping the x- and
-        #   z-rotations.
-        self.head_pose[3], self.head_pose[5] = self.head_pose[5], self.head_pose[3]
-        self.coil_pose[3], self.coil_pose[5] = self.coil_pose[5], self.coil_pose[3]
+        self.head_pose[:] = tracker_pose_to_sxyz(self.head_pose)
+        self.coil_pose[:] = tracker_pose_to_sxyz(self.coil_pose)
 
     def get_head_pose(self):
         return self.head_pose

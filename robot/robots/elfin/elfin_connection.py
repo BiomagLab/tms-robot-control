@@ -94,9 +94,6 @@ class ElfinConnection:
             self.connected = False
             return False, None
 
-        if verbose:
-            print("Done.")
-
         # Process the response.
         command = response[0]
         status = response[1]
@@ -114,6 +111,9 @@ class ElfinConnection:
         else:
             print("Unknown status")
             success = False
+
+        if verbose and success:
+            print("Done.")
 
         # XXX: Params returned by Elfin start from element 2 if the command was
         #   successful, otherwise element 2 is reserved for the error code. It would
@@ -467,4 +467,16 @@ class ElfinConnection:
         )
 
         success, _ = self._send_and_receive(request, verbose=verbose)
+        return success
+
+    def power_on_robot(self):
+        request = "GrpPowerOn," + str(self.ROBOT_ID)
+        success, _ = self._send_and_receive(request, verbose=True)
+        return success
+
+    def clean_errors(self):
+        request = ("GrpReset,"
+                + str(self.ROBOT_ID))
+
+        success, _ = self._send_and_receive(request, verbose=True)
         return success

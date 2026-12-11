@@ -307,8 +307,7 @@ class ImpedancePIDController:
         if self.sample_time > 0 and delta_time_actual < self.sample_time:
             return self.output
 
-        delta_time = self.sample_time if self.sample_time > 0 else delta_time_actual
-        delta_time = min(delta_time, 0.05)
+        delta_time = min(delta_time_actual, 0.05)
         # Compute displacement error (desired - actual)
         displacement_error = self.displacement_setpoint - feedback_value
 

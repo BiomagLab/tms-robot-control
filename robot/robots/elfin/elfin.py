@@ -61,7 +61,10 @@ class Elfin(Robot):
         was_tracking = self.tracking_motion_enabled and not self.connection.connected
         if not self.connection.connect():
             return False
-        return self.stop_robot() if was_tracking else True
+        if was_tracking and not self.stop_robot():
+            self.connection.disconnect()
+            return False
+        return True
 
     def disconnect(self):
         return self.connection.disconnect()
@@ -78,10 +81,16 @@ class Elfin(Robot):
         return self.connection.get_pose()
 
     def is_moving(self):
-        return self.connection.get_motion_state() == MotionState.IN_MOTION
+        state = self.connection.get_motion_state()
+        if state in (MotionState.ERROR, MotionState.UNKNOWN):
+            return None
+        return state == MotionState.IN_MOTION
 
     def is_error_state(self):
-        return self.connection.get_motion_state() == MotionState.ERROR
+        state = self.connection.get_motion_state()
+        if state == MotionState.UNKNOWN:
+            return None
+        return state == MotionState.ERROR
 
     def read_force_sensor(self):
         return self.connection.read_force_sensor()
@@ -136,9 +145,9 @@ class Elfin(Robot):
             if not self.connection.set_pose_tracking_state(True):
                 return False
 
-        return self.connection.set_pose_tracking_max_motion_limit(
-            speed_ratio
-        ) and self.connection.set_update_tracking_pose(displacement)
+        if not self.connection.set_pose_tracking_max_motion_limit(speed_ratio):
+            return False
+        return self.connection.set_update_tracking_pose(displacement)
 
     def pause_tracking(self):
         if self.tracking_motion_enabled:
@@ -148,6 +157,8 @@ class Elfin(Robot):
         return True
 
     def move_circular(self, start_position, waypoint, target, speed_ratio):
+        if not self.pause_tracking():
+            return False
         success = self.connection.set_speed_ratio(speed_ratio)
         if not success:
             return False
@@ -174,6 +185,8 @@ class Elfin(Robot):
         return success and tracking_paused
 
     def enable_free_drive(self):
+        if not self.pause_tracking():
+            return False
         success = self.connection.enable_assistive_robot()
         return success
 
@@ -185,3 +198,14 @@ class Elfin(Robot):
     def close(self):
         self.stop_robot()
         self.disconnect()
+
+    def clean_errors(self):
+        if self.tracking_motion_enabled:
+            if not self.stop_robot():
+                return False
+        else:
+            self.connection.stop_robot()
+        sleep(0.5)
+        self.connection.clean_errors()
+        sleep(1)
+        self.connection.power_on_robot()

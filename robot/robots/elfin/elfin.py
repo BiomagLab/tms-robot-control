@@ -12,6 +12,9 @@ class Elfin(Robot):
     The class for communicating with Elfin robot.
     """
 
+    # Allow new targets on every PID cycle.
+    dynamic_motion_interval = 0.0
+
     def __init__(self, ip, use_new_api=False):
         self.use_new_api = use_new_api
         self.connection = ElfinConnection(
@@ -55,7 +58,10 @@ class Elfin(Robot):
 
     # Connection
     def connect(self):
-        return self.connection.connect()
+        was_tracking = self.tracking_motion_enabled and not self.connection.connected
+        if not self.connection.connect():
+            return False
+        return self.stop_robot() if was_tracking else True
 
     def disconnect(self):
         return self.connection.disconnect()
@@ -65,20 +71,11 @@ class Elfin(Robot):
 
     # Initialization
     def initialize(self):
-        # For the PushServoP command to work, the TCP needs to be known
-        # The TCP is retried only once, when the system is initialized
-        # If the TCP is changed in the tech pendant while the software is running,
-        # the new TCP will not be updated until the tms-robot-control is restarted
-        if self.connection.use_new_api:
-            _, self.connection.tcp_coordinate_system = self.connection.get_current_tool_csc()
         pass
 
     # Robot state
     def get_pose(self):
         return self.connection.get_pose()
-    
-    def get_current_tool_csc(self):
-        return self.connection.get_current_tool_csc()
 
     def is_moving(self):
         return self.connection.get_motion_state() == MotionState.IN_MOTION
@@ -90,13 +87,14 @@ class Elfin(Robot):
         return self.connection.read_force_sensor()
 
     # Movement
+    def start_linear_move(self, target, speed_ratio):
+        if self.use_new_api:
+            return self.move_linear(target, speed_ratio)
+        return super().start_linear_move(target, speed_ratio)
+
     def move_linear(self, target, speed_ratio):
-        success = True
-        if(self.tracking_motion_enabled):
-            success = self.connection.set_pose_tracking_state(False)
-            if success:
-                self.tracking_motion_enabled = False
-                print("Disabled new motion tracking")
+        if not self.pause_tracking():
+            return False
         self._last_dynamic_target = None
         success = self.connection.set_speed_ratio(speed_ratio)
         if not success:
@@ -123,33 +121,31 @@ class Elfin(Robot):
 
         # Using MoveB in old API
         return self.connection.move_linear(target)
-    
-    ######
-    # Elfin API v6.5 functions
-    def tracking_motion (self, displacement, speed_ratio):
-        #set speed and relative position and enable tracking if not enabled
-        if not self.tracking_motion_enabled:
-            if (self.connection.set_pose_tracking_max_motion_limit(speed_ratio) and
-                # distance and rotation relative to target
-                self.connection.set_pose_tracking_target_pos([0,0,0,0,0,0]) and 
-                self.connection.set_pose_tracking_state(True)):
-                    self.tracking_motion_enabled = True
-                    print("New motion tracking enabled")
-        #update speed and update tracking target displacement
-        success1 = self.connection.set_pose_tracking_max_motion_limit(speed_ratio)
-        success2 = self.connection.set_update_tracking_pose(displacement)
-        return success1 and success2
 
-    #tracking has some drift when left enabled when not moving
-    def pause_tracking (self):
-        success = True
+    def tune_motion(self, target_pose, displacement, speed_ratio):
+        if not self.use_new_api:
+            return super().tune_motion(target_pose, displacement, speed_ratio)
+
+        if not self.tracking_motion_enabled:
+            if not self.connection.set_pose_tracking_max_motion_limit(speed_ratio):
+                return False
+            if not self.connection.set_pose_tracking_target_pos([0] * 6):
+                return False
+            # The tracking state is uncertain if the enable acknowledgement is lost.
+            self.tracking_motion_enabled = True
+            if not self.connection.set_pose_tracking_state(True):
+                return False
+
+        return self.connection.set_pose_tracking_max_motion_limit(
+            speed_ratio
+        ) and self.connection.set_update_tracking_pose(displacement)
+
+    def pause_tracking(self):
         if self.tracking_motion_enabled:
-            success = self.connection.set_pose_tracking_state(False)
-            if success:
-                self.tracking_motion_enabled = False
-                print("Paused new motion tracking")
-        return success
-    ######
+            if not self.connection.set_pose_tracking_state(False):
+                return False
+            self.tracking_motion_enabled = False
+        return True
 
     def move_circular(self, start_position, waypoint, target, speed_ratio):
         success = self.connection.set_speed_ratio(speed_ratio)
@@ -167,18 +163,15 @@ class Elfin(Robot):
         return self.connection.move_circular(start_position, waypoint, target)
 
     def stop_robot(self):
-        if self.tracking_motion_enabled:
-            sucess_tracking = self.connection.set_pose_tracking_state(False)
-            if sucess_tracking: 
-                print("New motion tracking disabled.")
+        was_tracking = self.tracking_motion_enabled
+        tracking_paused = self.pause_tracking()
+        if was_tracking:
             sleep(0.05)
+
         success = self.connection.stop_robot()
         self._last_dynamic_target = None
-
-        # After the stop command, it takes some milliseconds for the robot to stop. Wait for that time.
         sleep(0.05)
-
-        return success
+        return success and tracking_paused
 
     def enable_free_drive(self):
         success = self.connection.enable_assistive_robot()

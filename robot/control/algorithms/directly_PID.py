@@ -35,7 +35,7 @@ class DirectlyPIDAlgorithm:
         self.rotation_threshold = config["rotation_threshold"]
 
         self.robot_config = robot_config
-        self.last_time_update = time.time()
+        self.last_time_update = time.monotonic()
 
         self.reset_state()
 
@@ -86,7 +86,10 @@ class DirectlyPIDAlgorithm:
                 target_pose_in_robot_space_estimated_from_displacement
             )
         else:
-            success = self._tune(target_pose_in_robot_space_estimated_from_displacement, displacement_to_target)
+            success = self._tune(
+                target_pose_in_robot_space_estimated_from_displacement,
+                displacement_to_target,
+            )
 
         # TODO: The force sensor is not normalized for now - add some logic here.
         normalize_force_sensor = False
@@ -94,28 +97,13 @@ class DirectlyPIDAlgorithm:
         return success, normalize_force_sensor
 
     def _tune(self, target_pose_in_robot_space, displacement_to_target):
-        """
-        Executes a tuning motion depending on the robot type.
+        if time.monotonic() - self.last_time_update < self.robot.dynamic_motion_interval:
+            return True
 
-        For most robots, dynamic motion updates occur only every 0.2 seconds.
-        For Elfin variants and Dobot, motion updates are executed continuously.
-        """
-        robot_type = self.config.get("robot", "").lower()
-
-        # Default success value
-        success = True
-
-        # Different update logic depending on robot type
-        if robot_type == "elfin_new_api":
-            success = self.robot.tracking_motion(displacement_to_target, self.tuning_speed_ratio)
-        elif robot_type not in ["elfin", "dobot"]:
-            # For other robots, limit update rate to every 0.2 s
-            if time.time() - self.last_time_update > 0.2:
-                success = self.robot.dynamic_motion(
-                    target_pose_in_robot_space, self.tuning_speed_ratio
-                )
-                self.last_time_update = time.time()
-
+        success = self.robot.tune_motion(
+            target_pose_in_robot_space, displacement_to_target, self.tuning_speed_ratio
+        )
+        self.last_time_update = time.monotonic()
         return success
 
     def _move_to_safe_height(self, target_pose_in_robot_space=None):
@@ -136,7 +124,7 @@ class DirectlyPIDAlgorithm:
             pose[3] = target_pose_in_robot_space[3]
             pose[4] = target_pose_in_robot_space[4]
             pose[5] = target_pose_in_robot_space[5]
-        success = self.robot.move_linear(pose, self.default_speed_ratio)
+        success = self.robot.start_linear_move(pose, self.default_speed_ratio)
 
         # Transition to the next state if needed
         if (

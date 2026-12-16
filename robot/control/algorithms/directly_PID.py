@@ -56,8 +56,25 @@ class DirectlyPIDAlgorithm:
         max_translation = np.max(np.abs(displacement_to_target[:3]))
         max_rotation = np.max(np.abs(displacement_to_target[3:]))
 
-        if robot_pose[2] < self.config["safe_height"]:
-            # If the maximum translation or rotation to the target is larger than the threshold, initiate the motion sequence. If motion sequence is not initiated, check if it should be.
+        if self.motion_sequence_state == MotionSequenceState.MOVE_UPWARD:
+            # PID has zero dwell time, so READY can still mean the ascent is in progress.
+            moving = self.robot.is_moving()
+            if moving is None:
+                return False, False
+            if moving:
+                return True, False
+
+        if robot_pose[2] >= self.config["safe_height"]:
+            self.motion_sequence_state = MotionSequenceState.MOVE_TO_TARGET
+        elif self.motion_sequence_state == MotionSequenceState.MOVE_TO_TARGET:
+            # Re-arm only after the approach has brought both errors within limits.
+            if (
+                max_translation <= self.translation_threshold
+                and max_rotation <= self.rotation_threshold
+            ):
+                self.reset_state()
+        elif self.motion_sequence_state == MotionSequenceState.NOT_INITIATED:
+            # Start the upward sequence if either threshold is exceeded.
             if (
                 max_translation > self.translation_threshold
                 or max_rotation > self.rotation_threshold
@@ -74,12 +91,8 @@ class DirectlyPIDAlgorithm:
                             max_rotation, self.rotation_threshold
                         )
                     )
-                if self.motion_sequence_state == MotionSequenceState.NOT_INITIATED:
-                    print("Initiating motion sequence")
-                    # Start the motion sequence by moving upward.
-                    self.motion_sequence_state = MotionSequenceState.MOVE_UPWARD
-        else:
-            self.motion_sequence_state = MotionSequenceState.MOVE_TO_TARGET
+                print("Initiating motion sequence")
+                self.motion_sequence_state = MotionSequenceState.MOVE_UPWARD
 
         # If motion sequence is initiated, continue the sequence, otherwise perform tuning motion.
         if self.motion_sequence_state == MotionSequenceState.MOVE_UPWARD:

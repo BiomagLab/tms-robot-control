@@ -1234,6 +1234,9 @@ class RobotControl:
             if not self.robot.pause_tracking():
                 self.stop_robot()
                 return False, "Could not pause robot tracking"
+            # A paused PID skips the approach completion check in move_decision.
+            if self.config["movement_algorithm"] == "directly_PID":
+                self.movement_algorithm.reset_state()
             return True, ""
 
         self.last_tuning_time = time.time()

@@ -25,9 +25,10 @@ class MotionSequenceState(Enum):
 
 
 class DirectlyPIDAlgorithm:
-    def __init__(self, robot, config, robot_config):
+    def __init__(self, robot, config, robot_config, pid_group):
         self.robot = robot
         self.config = config
+        self.pid_group = pid_group
 
         self.default_speed_ratio = config["default_speed_ratio"]
         self.tuning_speed_ratio = config["tuning_speed_ratio"]
@@ -86,22 +87,21 @@ class DirectlyPIDAlgorithm:
                 target_pose_in_robot_space_estimated_from_displacement
             )
         else:
-            success = self._tune(
-                target_pose_in_robot_space_estimated_from_displacement,
-                displacement_to_target,
-            )
+            success = self.tune(target_pose_in_robot_space_estimated_from_displacement)
 
         # TODO: The force sensor is not normalized for now - add some logic here.
         normalize_force_sensor = False
 
         return success, normalize_force_sensor
 
-    def _tune(self, target_pose_in_robot_space, displacement_to_target):
+    def tune(self, target_pose_in_robot_space):
         if time.monotonic() - self.last_time_update < self.robot.dynamic_motion_interval:
             return True
 
         success = self.robot.tune_motion(
-            target_pose_in_robot_space, displacement_to_target, self.tuning_speed_ratio
+            target_pose_in_robot_space,
+            self.pid_group.get_correction(),
+            self.tuning_speed_ratio,
         )
         self.last_time_update = time.monotonic()
         return success

@@ -143,6 +143,10 @@ class PIDControllerGroup:
         rot_out = [-pid.output for pid in self.rotation_pids]
         return trans_out, rot_out
 
+    def get_correction(self):
+        translation, rotation = self.get_outputs()
+        return translation + rotation
+
     def get_force_setpoint(self):
         return self.translation_pids[2].force_setpoint
 

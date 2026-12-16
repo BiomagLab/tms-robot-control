@@ -489,6 +489,10 @@ class RobotControl:
         if self.displacement_to_target is None:
             return None
 
+        displacement = self.displacement_to_target
+        if self.config["movement_algorithm"] == "directly_PID":
+            displacement = self.pid_group.get_correction()
+
         robot_pose = self.robot_pose_storage.GetRobotPose()
         m_robot = robot_process.coordinates_to_transformation_matrix(
             position=robot_pose[:3],
@@ -502,13 +506,13 @@ class RobotControl:
         #   using two different conventions. The correct solution would be to change neuronavigation so that the displacement
         #   received from the there follows the same convention as used elsewhere in this code and most likely in neuronavigation
         #   as well.
-        a, b, g = np.radians(self.displacement_to_target[3:])
+        a, b, g = np.radians(displacement[3:])
 
         # XXX: The order of axis rotations in the displacement received from neuronavigation is: rx, ry, rz in a rotating frame ('rxyz').
         #   Hence, use that when generating the rotation matrix, even though 'sxyz' (equivalent to 'rzyx') is the convention used in the
         #   rest of the code.
         r_ref = tr.euler_matrix(a, b, g, axes="rxyz")
-        t_ref = tr.translation_matrix(self.displacement_to_target[:3])
+        t_ref = tr.translation_matrix(displacement[:3])
 
         # XXX: First rotate, then translate. This is done because displacement received from neuronavigation uses that order.
         m_offset = tr.multiply_matrices(r_ref, t_ref)
@@ -599,7 +603,6 @@ class RobotControl:
             self.pid_group.update_translation(translation, pressure_feedback)
             self.pid_group.update_rotation(angles_as_deg)
             self.z_offset = translation[2]
-            translation, angles_as_deg = self.pid_group.get_outputs()
 
         self.displacement_to_target = list(translation) + list(angles_as_deg)
 
@@ -689,6 +692,7 @@ class RobotControl:
                     robot=robot,
                     config=self.config,
                     robot_config=self.robot_config,
+                    pid_group=self.pid_group,
                 )
 
             else:
@@ -769,10 +773,13 @@ class RobotControl:
         """
         Sends a z-offset update to the neuronavigation system if the applied force is stable.
         """
-        # displacement_to_target = [x, y, z, rx, ry, rz]
-        # Return early if any components (except Z) are within threshold
         if self.displacement_to_target is not None:
-            if any(abs(self.displacement_to_target[i]) > 2 for i in [0, 1, 3, 4, 5]):
+            displacement = self.displacement_to_target
+            if self.config["movement_algorithm"] == "directly_PID":
+                displacement = self.pid_group.get_correction()
+            # displacement = [x, y, z, rx, ry, rz]
+            # Return early if any component except Z exceeds the threshold.
+            if any(abs(displacement[i]) > 2 for i in [0, 1, 3, 4, 5]):
                 return
         z_offset = round(z_offset, 2)
         # Check stability with pressure taking priority over force
@@ -1247,31 +1254,32 @@ class RobotControl:
             self.displacement_to_target = None
             return True, ""
 
-        robot_pose = self.robot_pose_storage.GetRobotPose()
-
+        # Move the robot.
+        self.print_every(
+            1.0,
+            "last_displacement_print_time",
+            "Displacement to target:",
+            np.array(self.displacement_to_target),
+        )
+        target_pose = self.target_pose_in_robot_space_estimated_from_displacement
         if self._pressure_recovery_started_at is not None:
-            target_xyz = np.asarray(self.target_pose_in_robot_space_estimated_from_displacement[:3], dtype=float)
+            target_xyz = np.asarray(target_pose[:3], dtype=float)
             if (
                 not np.isfinite(target_xyz).all()
                 or np.linalg.norm(target_xyz - self._pressure_recovery_origin) > const.PRESSURE_RECOVERY_MAX_TRAVEL_MM
             ):
                 warning = self._stop_pressure_tracking("Contact recovery command exceeds travel limit; tracking stopped.")
                 return False, warning
-
-        # Move the robot.
-        self.print_every(
-            1.0,
-            "last_displacement_print_time",
-            "Moving the robot based on the displacement:",
-            np.array(self.displacement_to_target),
-        )
-        success, normalize_force_sensor = self.movement_algorithm.move_decision(
-            displacement_to_target=self.displacement_to_target,
-            target_pose_in_robot_space_estimated_from_head_pose=self.target_pose_in_robot_space_estimated_from_head_pose,
-            target_pose_in_robot_space_estimated_from_displacement=self.target_pose_in_robot_space_estimated_from_displacement,
-            robot_pose=robot_pose,
-            head_center=self.head_center,
-        )
+            # Only the PID correction has been checked against the recovery travel limit.
+            success = self.movement_algorithm.tune(target_pose)
+        else:
+            success, normalize_force_sensor = self.movement_algorithm.move_decision(
+                displacement_to_target=self.displacement_to_target,
+                target_pose_in_robot_space_estimated_from_head_pose=self.target_pose_in_robot_space_estimated_from_head_pose,
+                target_pose_in_robot_space_estimated_from_displacement=target_pose,
+                robot_pose=self.robot_pose_storage.GetRobotPose(),
+                head_center=self.head_center,
+            )
 
         if not success:
             if not self.robot.pause_tracking():

@@ -360,6 +360,7 @@ class ImpedancePIDController:
 
         else:
             self.PTerm = self.Kp * displacement_error
+            previous_integral = self.ITerm
             self.ITerm += displacement_error * delta_time
             self.ITerm = max(-self.windup_guard, min(self.windup_guard, self.ITerm))
             delta_error = displacement_error - self.last_displacement_error
@@ -367,8 +368,9 @@ class ImpedancePIDController:
             unclamped = self.PTerm + (self.Ki * self.ITerm) + (self.Kd * self.DTerm)
             self.output = max(self.output_min, min(unclamped, self.output_max))
 
-            if unclamped != self.output and self.Ki != 0:
-                self.ITerm = (self.output - self.PTerm - self.Kd * self.DTerm) / self.Ki
+            # Reject only integration that pushes the output further into saturation.
+            if (unclamped - self.output) * self.Ki * displacement_error > 0:
+                self.ITerm = previous_integral
             self.last_displacement_error = displacement_error
 
         # Store last update time and error for future calculations

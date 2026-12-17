@@ -600,7 +600,14 @@ class RobotControl:
             pressure_feedback = (
                 self.get_pressure_sensor_values() if self.pressure_pid_active else None
             )
-            self.pid_group.update_translation(translation, pressure_feedback)
+            self.pid_group.update_translation(
+                translation,
+                pressure_feedback,
+                hold_z=(
+                    self.config["use_pressure_sensor"]
+                    and self._pressure_pid_done_for_current_target
+                ),
+            )
             self.pid_group.update_rotation(angles_as_deg)
             self.z_offset = translation[2]
 
@@ -1221,16 +1228,21 @@ class RobotControl:
         else:
             is_time_to_tune = False
 
-        # Determine if pressure feedback is either not available or within acceptable range.
-        if self.pressure_pid_active and self.pressure_sensor is not None:
-            force_ok = self.pressure_sensor.is_force_near_setpoint(
+        # Pressure controls only Z. Keep tracking lateral and angular errors at the target.
+        if (
+            self.config["movement_algorithm"] == "directly_PID"
+            and self.config["use_pressure_sensor"]
+            and (self.pressure_pid_active or self._pressure_pid_done_for_current_target)
+        ):
+            can_pause = False
+        elif self.pressure_pid_active and self.pressure_sensor is not None:
+            can_pause = self.pressure_sensor.is_force_near_setpoint(
                 self.pid_group.get_force_setpoint()
             )
         else:
-            force_ok = True
+            can_pause = True
 
-        # Check if the robot is already in the target position and not enough time has passed since the last tuning.
-        if self.target_reached and not is_time_to_tune and force_ok:
+        if self.target_reached and not is_time_to_tune and can_pause:
             if not self.robot.pause_tracking():
                 self.stop_robot()
                 return False, "Could not pause robot tracking"

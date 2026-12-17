@@ -1367,6 +1367,8 @@ class RobotControl:
         self.moving_away_from_head = success
 
         if success:
+            # An intentional retreat ends contact even if the next approach uses the same target.
+            self._pressure_pid_done_for_current_target = False
             self.robot_state_controller.set_state_to_start_moving()
 
         return success

@@ -43,6 +43,19 @@ class DirectlyPIDAlgorithm:
     def reset_state(self):
         self.motion_sequence_state = MotionSequenceState.NOT_INITIATED
 
+    def exceeds_thresholds(self, displacement):
+        return (
+            np.max(np.abs(displacement[:3])) > self.translation_threshold
+            or np.max(np.abs(displacement[3:])) > self.rotation_threshold
+        )
+
+    def should_start_ascent(self, displacement, robot_pose):
+        return (
+            self.motion_sequence_state == MotionSequenceState.NOT_INITIATED
+            and robot_pose[2] < self.config["safe_height"]
+            and self.exceeds_thresholds(displacement)
+        )
+
     def move_decision(
         self,
         displacement_to_target,
@@ -51,10 +64,6 @@ class DirectlyPIDAlgorithm:
         robot_pose,
         head_center,
     ):
-
-        # Compute the maximum translation and rotation to the target.
-        max_translation = np.max(np.abs(displacement_to_target[:3]))
-        max_rotation = np.max(np.abs(displacement_to_target[3:]))
 
         if self.motion_sequence_state == MotionSequenceState.MOVE_UPWARD:
             # PID has zero dwell time, so READY can still mean the ascent is in progress.
@@ -68,31 +77,23 @@ class DirectlyPIDAlgorithm:
             self.motion_sequence_state = MotionSequenceState.MOVE_TO_TARGET
         elif self.motion_sequence_state == MotionSequenceState.MOVE_TO_TARGET:
             # Re-arm only after the approach has brought both errors within limits.
-            if (
-                max_translation <= self.translation_threshold
-                and max_rotation <= self.rotation_threshold
-            ):
+            if not self.exceeds_thresholds(displacement_to_target):
                 self.reset_state()
-        elif self.motion_sequence_state == MotionSequenceState.NOT_INITIATED:
-            # Start the upward sequence if either threshold is exceeded.
-            if (
-                max_translation > self.translation_threshold
-                or max_rotation > self.rotation_threshold
-            ):
-                if max_translation > self.translation_threshold:
-                    print(
-                        "Translation ({:.2f} mm) exceeds the threshold ({:.2f} mm)".format(
-                            max_translation, self.translation_threshold
-                        )
-                    )
-                if max_rotation > self.rotation_threshold:
-                    print(
-                        "Rotation ({:.2f} deg) exceeds the threshold ({:.2f} deg)".format(
-                            max_rotation, self.rotation_threshold
-                        )
-                    )
-                print("Initiating motion sequence")
-                self.motion_sequence_state = MotionSequenceState.MOVE_UPWARD
+        elif self.should_start_ascent(displacement_to_target, robot_pose):
+            max_translation = np.max(np.abs(displacement_to_target[:3]))
+            max_rotation = np.max(np.abs(displacement_to_target[3:]))
+            if max_translation > self.translation_threshold:
+                print(
+                    f"Translation ({max_translation:.2f} mm) exceeds the threshold "
+                    f"({self.translation_threshold:.2f} mm)"
+                )
+            if max_rotation > self.rotation_threshold:
+                print(
+                    f"Rotation ({max_rotation:.2f} deg) exceeds the threshold "
+                    f"({self.rotation_threshold:.2f} deg)"
+                )
+            print("Initiating motion sequence")
+            self.motion_sequence_state = MotionSequenceState.MOVE_UPWARD
 
         # If motion sequence is initiated, continue the sequence, otherwise perform tuning motion.
         if self.motion_sequence_state == MotionSequenceState.MOVE_UPWARD:

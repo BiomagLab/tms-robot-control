@@ -11,7 +11,7 @@ import robot.robots.dobot.dobot as dobot
 import robot.robots.elfin.elfin as elfin
 import robot.robots.universal_robot.universal_robot as ur
 import robot.transformations as tr
-from robot.control.algorithms.directly_PID import DirectlyPIDAlgorithm
+from robot.control.algorithms.directly_PID import DirectlyPIDAlgorithm, MotionSequenceState
 from robot.control.algorithms.directly_upward import DirectlyUpwardAlgorithm
 from robot.control.algorithms.radially_outward import RadiallyOutwardAlgorithm
 from robot.control.color import Color
@@ -142,6 +142,7 @@ class RobotControl:
 
     def _reset_pressure_recovery(self):
         self._pressure_low_since = None
+        self._pressure_contact_lost = False
         self._pressure_recovery_started_at = None
         self._pressure_recovery_origin = None
 
@@ -787,14 +788,18 @@ class RobotControl:
         """
         Sends a z-offset update to the neuronavigation system if the applied force is stable.
         """
-        if self.displacement_to_target is not None:
-            displacement = self.displacement_to_target
-            if self.config["movement_algorithm"] == "directly_PID":
-                displacement = self.pid_group.get_correction()
-            # displacement = [x, y, z, rx, ry, rz]
-            # Return early if any component except Z exceeds the threshold.
-            if any(abs(displacement[i]) > 2 for i in [0, 1, 3, 4, 5]):
+        displacement = self.displacement_to_target
+        if self.config["movement_algorithm"] == "directly_PID":
+            # A capped PID output can look stable while the coil is still far away.
+            if (
+                displacement is None
+                or self.movement_algorithm.motion_sequence_state == MotionSequenceState.MOVE_UPWARD
+                or self.movement_algorithm.exceeds_thresholds(displacement)
+            ):
                 return
+            displacement = self.pid_group.get_correction()
+        if displacement is not None and any(abs(displacement[i]) > 2 for i in [0, 1, 3, 4, 5]):
+            return
         z_offset = round(z_offset, 2)
         # Check stability with pressure taking priority over force
         if self.pressure_pid_active:
@@ -996,32 +1001,32 @@ class RobotControl:
             return None
 
         if self.feedback_pressure_sensor <= const.PRESSURE_UPPER_THRESHOLD_RATIO * setpoint:
-            reason = "excess pressure"
+            self._reactivate_pressure_pid("excess pressure")
         elif (
-            self.feedback_pressure_sensor >= const.PRESSURE_LOWER_THRESHOLD_RATIO * setpoint
+            not self._head_motion_paused
+            and self.feedback_pressure_sensor >= const.PRESSURE_LOWER_THRESHOLD_RATIO * setpoint
             and self.tracker.head_visible
             and self.tracker.coil_visible
         ):
             if self._pressure_low_since is None:
                 self._pressure_low_since = sample_time
-            if sample_time - self._pressure_low_since < const.PRESSURE_CONTACT_LOSS_DELAY_SECONDS:
-                return None
-            if not np.isfinite(pose_xyz).all():
+            # Only start recovery after checking head speed and the current target error.
+            self._pressure_contact_lost = (
+                sample_time - self._pressure_low_since >= const.PRESSURE_CONTACT_LOSS_DELAY_SECONDS
+            )
+            if self._pressure_contact_lost and not np.isfinite(pose_xyz).all():
                 return self._stop_pressure_tracking("Robot pose unavailable for contact recovery; tracking stopped.")
-            reason = "insufficient pressure"
         else:
             self._pressure_low_since = None
-            return None
+            self._pressure_contact_lost = False
+        return None
 
+    def _reactivate_pressure_pid(self, reason):
         self._pressure_pid_done_for_current_target = False
         self._set_pressure_pid_active(True)
         # Wait for a displacement computed with the newly activated controller.
         self.displacement_to_target = None
-        if reason == "insufficient pressure":
-            self._pressure_recovery_started_at = now
-            self._pressure_recovery_origin = pose_xyz.copy()
         print(f"Pressure PID reactivated: {reason} ({self.feedback_pressure_sensor:.2f}).")
-        return None
 
     def _is_force_safety_monitoring_enabled(self):
         return (
@@ -1284,7 +1289,19 @@ class RobotControl:
             np.array(self.displacement_to_target),
         )
         target_pose = self.target_pose_in_robot_space_estimated_from_displacement
-        if self._pressure_recovery_started_at is not None:
+        robot_pose = self.robot_pose_storage.GetRobotPose()
+        start_ascent = (
+            self.config["movement_algorithm"] == "directly_PID"
+            and self.config["use_pressure_sensor"]
+            and self.movement_algorithm.should_start_ascent(self.displacement_to_target, robot_pose)
+        )
+        if self._pressure_contact_lost and not start_ascent:
+            self._reactivate_pressure_pid("insufficient pressure")
+            self._pressure_recovery_started_at = time.monotonic()
+            self._pressure_recovery_origin = np.array(robot_pose[:3], dtype=float)
+            return True, ""
+
+        if self._pressure_recovery_started_at is not None and not start_ascent:
             target_xyz = np.asarray(target_pose[:3], dtype=float)
             if (
                 not np.isfinite(target_xyz).all()
@@ -1299,11 +1316,22 @@ class RobotControl:
                 displacement_to_target=self.displacement_to_target,
                 target_pose_in_robot_space_estimated_from_head_pose=self.target_pose_in_robot_space_estimated_from_head_pose,
                 target_pose_in_robot_space_estimated_from_displacement=target_pose,
-                robot_pose=self.robot_pose_storage.GetRobotPose(),
+                robot_pose=robot_pose,
                 head_center=self.head_center,
             )
+            if success and start_ascent:
+                # The retreat intentionally breaks contact. Approach with a fresh pressure cycle.
+                self._reset_pressure_recovery()
+                self._pressure_pid_done_for_current_target = False
+                if self.pressure_pid_active:
+                    self.pressure_sensor.clear_buffer()
+                    self.pid_group.clear()
+                else:
+                    self._set_pressure_pid_active(True)
 
         if not success:
+            if start_ascent:
+                self.movement_algorithm.reset_state()
             if not self.robot.pause_tracking():
                 self.stop_robot()
             warning = "Error: Could not move the robot"

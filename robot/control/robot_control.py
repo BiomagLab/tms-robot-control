@@ -20,6 +20,8 @@ from robot.control.robot_state_controller import RobotState, RobotStateControlle
 from robot.sensors.force_and_torque_sensor import BufferedForceTorqueSensor
 from robot.sensors.pressure_sensor import BufferedPressureSensorReader
 
+HEAD_MOTION_WARNING = "Warning: Head is moving too fast"
+
 
 class RobotObjective(Enum):
     NONE = 0
@@ -48,6 +50,9 @@ class RobotControl:
 
         self.robot_pose_storage = coordinates.RobotPoseStorage()
         self.tracker = coordinates.Tracker()
+        self._tracker_received_at = None
+        self._filtered_tracker_at = None
+        self._head_motion_paused = False
 
         self.robot = None
 
@@ -282,13 +287,14 @@ class RobotControl:
 
         print("Target unset")
 
-    def on_update_tracker_poses(self, data):
+    def on_update_tracker_poses(self, data, received_at=None):
         if len(data) > 1:
             poses = data["poses"]
             visibilities = data["visibilities"]
             self.tracker.SetCoordinates(
                 np.vstack([poses[0], poses[1], poses[self.coil_index]]), [visibilities[0], visibilities[1], visibilities[self.coil_index]]
             )
+            self._tracker_received_at = time.monotonic() if received_at is None else received_at
 
     def on_set_coil_index(self, data):
         self._reset_displacement_feedback()
@@ -413,6 +419,7 @@ class RobotControl:
                 return False
         self._reset_displacement_feedback()
         self.objective = RobotObjective(objective)
+        self._head_motion_paused = False
         self._reset_pressure_recovery()
 
         print("")
@@ -458,7 +465,7 @@ class RobotControl:
         """Refresh tracker selection and apply each newly consumed feedback sample."""
         for topic, (msg, received_at) in updates.items():
             if topic == const.UPDATE_TRACKER_POSES:
-                self.on_update_tracker_poses(msg["data"])
+                self.on_update_tracker_poses(msg["data"], received_at=received_at)
             elif topic == const.UPDATE_DISPLACEMENT_TO_TARGET:
                 self.on_update_displacement_to_target(
                     msg["data"], received_at=received_at
@@ -1184,20 +1191,20 @@ class RobotControl:
         if not self.tracker.head_visible or not self.tracker.coil_visible:
             print("Warning: Head marker is not visible")
 
-        # Check that the head is not moving too fast.
-        if self.process_tracker.is_head_moving_too_fast(self.head_pose_in_robot_space):
-            warning = "Warning: Head is moving too fast"
-            print(warning)
-            # Stop the robot. This is done because if the head is moving too fast, we cannot trust that the ongoing
-            # movement does not collide with the head.
-            self.stop_robot()
+        if self.process_tracker.is_head_moving_too_fast(
+            self.head_pose_in_robot_space, self._filtered_tracker_at
+        ):
+            if not self._head_motion_paused:
+                self._head_motion_paused = self.stop_robot()
+                self.movement_algorithm.reset_state()
+            return True, HEAD_MOTION_WARNING
 
-            # Reset the state of the movement algorithm. This is done because the movement algorithm may have trouble
-            # resuming the state after the robot is stopped - this is the case for 'directly upward' algorithm - hence,
-            # it's better to continue from a known, well-defined state.
-            self.movement_algorithm.reset_state()
-
-            return True, warning
+        if self._head_motion_paused:
+            # Resume on a fresh displacement, without PID error accumulated during the stop.
+            self._head_motion_paused = False
+            self._reset_displacement_feedback()
+            self.pid_group.clear()
+            return True, ""
 
         # Check if the target is outside the working space. If so, return early.
         if not self.target_pose_in_robot_space_estimated_from_displacement:
@@ -1409,9 +1416,12 @@ class RobotControl:
 
             return
 
-        head_pose_in_tracker_space_filtered = self.process_tracker.kalman_filter(
-            self.tracker.head_pose
-        )
+        if self._filtered_tracker_at is None or self._tracker_received_at > self._filtered_tracker_at:
+            self._filtered_tracker_at = self._tracker_received_at
+            self.head_pose_in_tracker_space_filtered = self.process_tracker.kalman_filter(
+                self.tracker.head_pose
+            )
+        head_pose_in_tracker_space_filtered = self.head_pose_in_tracker_space_filtered
 
         if self.tracker.m_tracker_to_robot is not None:
             head_pose_in_robot_space = self.tracker.transform_pose_to_robot_space(
@@ -1434,7 +1444,6 @@ class RobotControl:
 
         # Update the state variables.
         self.head_center = head_center
-        self.head_pose_in_tracker_space_filtered = head_pose_in_tracker_space_filtered
         self.head_pose_in_robot_space = head_pose_in_robot_space
         self.target_pose_in_robot_space_estimated_from_displacement = (
             target_pose_in_robot_space_estimated_from_displacement
@@ -1466,14 +1475,19 @@ class RobotControl:
                 self.warning_timestamp = now
                 print(warning)
                 self.send_warning_to_neuronavigation(warning)
-        else:
-            # No new warning → keep showing existing one until timeout
-            if self.active_warning and (now - self.warning_timestamp) > self.warning_duration:
-                self.send_warning_to_neuronavigation("")
-                self.active_warning = None
+        elif self.active_warning and (
+            self.active_warning == HEAD_MOTION_WARNING
+            or now - self.warning_timestamp > self.warning_duration
+        ):
+            self.send_warning_to_neuronavigation("")
+            self.active_warning = None
         if self.config["use_pressure_sensor"]:
             self.send_force_sensor_data_to_neuronavigation(self.feedback_pressure_sensor)
-            if self.objective == RobotObjective.TRACK_TARGET and self.pressure_pid_active:
+            if (
+                self.objective == RobotObjective.TRACK_TARGET
+                and self.pressure_pid_active
+                and not self._head_motion_paused
+            ):
                 self.send_force_stability_to_neuronavigation(self.z_offset)
 
     def update(self):

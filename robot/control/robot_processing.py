@@ -1,8 +1,10 @@
 import time
+from collections import deque
 
 import cv2
 import numpy as np
 
+import robot.constants as const
 import robot.transformations as tr
 
 
@@ -81,19 +83,16 @@ def AffineTransformation(tracker, robot):
 
 
 def estimate_head_velocity(coord_vel, timestamps):
-    coord_vel = np.vstack(np.array(coord_vel))
-    coord_init = coord_vel[: int(len(coord_vel) / 2)].mean(axis=0)
-    coord_final = coord_vel[int(len(coord_vel) / 2) :].mean(axis=0)
-
-    distance = coord_final - coord_init
-
-    delta_time = timestamps[-1] - timestamps[0]
-    if delta_time == 0:
-        velocity = np.zeros(6)
-    else:
-        velocity = distance / delta_time
-
-    return velocity, distance
+    poses = np.array(coord_vel, dtype=float)
+    poses[:, 3:] = np.unwrap(poses[:, 3:], axis=0, period=360)
+    times = np.asarray(timestamps) - timestamps[0]
+    middle = len(poses) // 2
+    distance = poses[middle:].mean(axis=0) - poses[:middle].mean(axis=0)
+    # Each mean pose corresponds to the mean time of the same samples.
+    delta_time = times[middle:].mean() - times[:middle].mean()
+    if delta_time <= 0:
+        return np.zeros(6), distance
+    return distance / delta_time, distance
 
 
 def compute_versor(init_point, final_point, scale):
@@ -395,11 +394,10 @@ class TrackerProcessing:
     def __init__(self, robot_config):
         self.robot_config = robot_config
 
-        self.coord_vel = []
-        self.timestamps = []
-        self.velocity_vector = []
-        self.kalman_coord_vector = []
-        self.velocity_std = 0
+        self.coord_vel = deque(maxlen=50)
+        self.timestamps = deque(maxlen=50)
+        self.recent_fast_motion = deque(maxlen=25)
+        self.kalman_coord_vector = deque(maxlen=20)
         self.tracker_fiducials = 3 * [None]
 
         self.tracker_stabilizers = [
@@ -426,52 +424,52 @@ class TrackerProcessing:
 
     def kalman_filter(self, coord_tracker):
         kalman_array = []
-        pose_np = np.array((coord_tracker[:3], coord_tracker[3:])).flatten()
+        pose_np = np.array(coord_tracker, dtype=float)
+        if self.kalman_coord_vector:
+            # Keep angles continuous before filtering across the +/-180 degree boundary.
+            previous = self.kalman_coord_vector[-1][3:]
+            pose_np[3:] = previous + (pose_np[3:] - previous + 180) % 360 - 180
         for value, ps_stb in zip(pose_np, self.tracker_stabilizers):
+            if not self.kalman_coord_vector:
+                ps_stb.filter.statePost = np.array([[value], [0]], dtype=np.float32)
             ps_stb.update_kalman([value])
             kalman_array.append(ps_stb.state[0])
         coord_kalman = np.hstack(kalman_array)
 
-        self.kalman_coord_vector.append(coord_kalman[:3])
-        if len(self.kalman_coord_vector) < 20:  # avoid initial fluctuations
-            coord_kalman = coord_tracker
-        else:
-            del self.kalman_coord_vector[0]
-
+        self.kalman_coord_vector.append(pose_np)
+        if len(self.kalman_coord_vector) < self.kalman_coord_vector.maxlen:
+            return pose_np
         return coord_kalman
 
-    def is_head_moving_too_fast(self, current_ref):
-        """
-        Check if the head velocity is above the threshold. If yes, return True, otherwise False.
-        """
+    def is_head_moving_too_fast(self, current_ref, received_at=None):
+        """Hold tracking until the last 25 velocity estimates are within limits."""
+        received_at = time.monotonic() if received_at is None else received_at
+        if self.timestamps and received_at <= self.timestamps[-1]:
+            return any(self.recent_fast_motion)
+        if self.timestamps and (
+            received_at - self.timestamps[-1] > const.MAX_NAVIGATION_UPDATE_GAP_SECONDS
+        ):
+            self.timestamps.clear()
+            self.coord_vel.clear()
+
         self.coord_vel.append(current_ref)
-        self.timestamps.append(time.time())
-        if len(self.coord_vel) >= 50:
-            head_velocity, head_distance = estimate_head_velocity(
-                self.coord_vel, self.timestamps
+        self.timestamps.append(received_at)
+        # Bound the window by time as well as sample count for slower trackers.
+        window = (self.timestamps.maxlen - 1) * self.robot_config["sleep"]
+        while len(self.timestamps) > 2 and received_at - self.timestamps[1] >= window:
+            self.timestamps.popleft()
+            self.coord_vel.popleft()
+        if (
+            len(self.timestamps) == self.timestamps.maxlen
+            or received_at - self.timestamps[0] >= window
+        ):
+            velocity, _ = estimate_head_velocity(self.coord_vel, self.timestamps)
+            limit = self.robot_config["head_velocity_threshold"]
+            self.recent_fast_motion.append(
+                np.linalg.norm(velocity[:3]) > limit
+                or np.linalg.norm(velocity[3:]) > limit
             )
-            self.velocity_vector.append(head_velocity)
-
-            del self.coord_vel[0]
-            del self.timestamps[0]
-
-            if len(self.velocity_vector) >= 25:
-                self.velocity_std = np.std(self.velocity_vector)
-                del self.velocity_vector[0]
-
-            head_velocity_threshold = self.robot_config["head_velocity_threshold"]
-            if self.velocity_std > head_velocity_threshold or any(
-                np.abs(head_velocity) > head_velocity_threshold
-            ):
-                self.coord_vel = []
-                self.timestamps = []
-                return True
-            else:
-                self.coord_vel = []
-                self.timestamps = []
-                return False
-
-        return False
+        return any(self.recent_fast_motion)
 
     def estimate_head_center_in_robot_space(
         self, m_tracker_to_robot, head_pose_in_tracker_space

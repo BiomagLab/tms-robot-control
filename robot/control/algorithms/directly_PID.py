@@ -128,6 +128,7 @@ class DirectlyPIDAlgorithm:
         if not success:
             return False
 
+        restart_motion = False
         # Set the safe height
         actual_pose_z = pose[2]
         # Determine the height to move to, either move to the safe height or stay at current height. Cannot move down.
@@ -138,6 +139,10 @@ class DirectlyPIDAlgorithm:
             pose[3] = target_pose_in_robot_space[3]
             pose[4] = target_pose_in_robot_space[4]
             pose[5] = target_pose_in_robot_space[5]
+
+        if self.robot.tracking_motion_enabled:
+            self.robot.pause_tracking()
+            restart_motion = True
         success = self.robot.start_linear_move(pose, self.default_speed_ratio)
 
         # Transition to the next state if needed
@@ -147,6 +152,9 @@ class DirectlyPIDAlgorithm:
             and (actual_pose_z >= self.config["safe_height"])
         ):
             self.motion_sequence_state = self.motion_sequence_state.next()
+
+        if restart_motion:
+            self.robot.tracking_motion_enabled = True
 
         return success
 

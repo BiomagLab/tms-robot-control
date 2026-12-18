@@ -25,9 +25,10 @@ class MotionSequenceState(Enum):
 
 
 class DirectlyPIDAlgorithm:
-    def __init__(self, robot, config, robot_config):
+    def __init__(self, robot, config, robot_config, pid_group):
         self.robot = robot
         self.config = config
+        self.pid_group = pid_group
 
         self.default_speed_ratio = config["default_speed_ratio"]
         self.tuning_speed_ratio = config["tuning_speed_ratio"]
@@ -35,12 +36,25 @@ class DirectlyPIDAlgorithm:
         self.rotation_threshold = config["rotation_threshold"]
 
         self.robot_config = robot_config
-        self.last_time_update = time.time()
+        self.last_time_update = time.monotonic()
 
         self.reset_state()
 
     def reset_state(self):
         self.motion_sequence_state = MotionSequenceState.NOT_INITIATED
+
+    def exceeds_thresholds(self, displacement):
+        return (
+            np.max(np.abs(displacement[:3])) > self.translation_threshold
+            or np.max(np.abs(displacement[3:])) > self.rotation_threshold
+        )
+
+    def should_start_ascent(self, displacement, robot_pose):
+        return (
+            self.motion_sequence_state == MotionSequenceState.NOT_INITIATED
+            and robot_pose[2] < self.config["safe_height"]
+            and self.exceeds_thresholds(displacement)
+        )
 
     def move_decision(
         self,
@@ -51,34 +65,35 @@ class DirectlyPIDAlgorithm:
         head_center,
     ):
 
-        # Compute the maximum translation and rotation to the target.
-        max_translation = np.max(np.abs(displacement_to_target[:3]))
-        max_rotation = np.max(np.abs(displacement_to_target[3:]))
+        if self.motion_sequence_state == MotionSequenceState.MOVE_UPWARD:
+            # PID has zero dwell time, so READY can still mean the ascent is in progress.
+            moving = self.robot.is_moving()
+            if moving is None:
+                return False, False
+            if moving:
+                return True, False
 
-        if robot_pose[2] < self.config["safe_height"]:
-            # If the maximum translation or rotation to the target is larger than the threshold, initiate the motion sequence. If motion sequence is not initiated, check if it should be.
-            if (
-                max_translation > self.translation_threshold
-                or max_rotation > self.rotation_threshold
-            ):
-                if max_translation > self.translation_threshold:
-                    print(
-                        "Translation ({:.2f} mm) exceeds the threshold ({:.2f} mm)".format(
-                            max_translation, self.translation_threshold
-                        )
-                    )
-                if max_rotation > self.rotation_threshold:
-                    print(
-                        "Rotation ({:.2f} deg) exceeds the threshold ({:.2f} deg)".format(
-                            max_rotation, self.rotation_threshold
-                        )
-                    )
-                if self.motion_sequence_state == MotionSequenceState.NOT_INITIATED:
-                    print("Initiating motion sequence")
-                    # Start the motion sequence by moving upward.
-                    self.motion_sequence_state = MotionSequenceState.MOVE_UPWARD
-        else:
+        if robot_pose[2] >= self.config["safe_height"]:
             self.motion_sequence_state = MotionSequenceState.MOVE_TO_TARGET
+        elif self.motion_sequence_state == MotionSequenceState.MOVE_TO_TARGET:
+            # Re-arm only after the approach has brought both errors within limits.
+            if not self.exceeds_thresholds(displacement_to_target):
+                self.reset_state()
+        elif self.should_start_ascent(displacement_to_target, robot_pose):
+            max_translation = np.max(np.abs(displacement_to_target[:3]))
+            max_rotation = np.max(np.abs(displacement_to_target[3:]))
+            if max_translation > self.translation_threshold:
+                print(
+                    f"Translation ({max_translation:.2f} mm) exceeds the threshold "
+                    f"({self.translation_threshold:.2f} mm)"
+                )
+            if max_rotation > self.rotation_threshold:
+                print(
+                    f"Rotation ({max_rotation:.2f} deg) exceeds the threshold "
+                    f"({self.rotation_threshold:.2f} deg)"
+                )
+            print("Initiating motion sequence")
+            self.motion_sequence_state = MotionSequenceState.MOVE_UPWARD
 
         # If motion sequence is initiated, continue the sequence, otherwise perform tuning motion.
         if self.motion_sequence_state == MotionSequenceState.MOVE_UPWARD:
@@ -86,39 +101,23 @@ class DirectlyPIDAlgorithm:
                 target_pose_in_robot_space_estimated_from_displacement
             )
         else:
-            success = self._tune(target_pose_in_robot_space_estimated_from_displacement)
+            success = self.tune(target_pose_in_robot_space_estimated_from_displacement)
 
         # TODO: The force sensor is not normalized for now - add some logic here.
         normalize_force_sensor = False
 
         return success, normalize_force_sensor
 
-    def _tune(self, target_pose_in_robot_space):
-        """
-        Executes a tuning motion depending on the robot type.
+    def tune(self, target_pose_in_robot_space):
+        if time.monotonic() - self.last_time_update < self.robot.dynamic_motion_interval:
+            return True
 
-        For most robots, dynamic motion updates occur only every 0.2 seconds.
-        For Elfin variants and Dobot, motion updates are executed continuously.
-        """
-        robot_type = self.config.get("robot", "").lower()
-
-        # Default success value
-        success = True
-
-        # Different update logic depending on robot type
-        if robot_type in ["elfin", "elfin_new_api", "dobot"]:
-            # For Elfin variants or Dobot, allow continuous updates
-            success = self.robot.dynamic_motion(
-                target_pose_in_robot_space, self.tuning_speed_ratio
-            )
-        else:
-            # For other robots, limit update rate to every 0.2 s
-            if time.time() - self.last_time_update > 0.2:
-                success = self.robot.dynamic_motion(
-                    target_pose_in_robot_space, self.tuning_speed_ratio
-                )
-                self.last_time_update = time.time()
-
+        success = self.robot.tune_motion(
+            target_pose_in_robot_space,
+            self.pid_group.get_correction(),
+            self.tuning_speed_ratio,
+        )
+        self.last_time_update = time.monotonic()
         return success
 
     def _move_to_safe_height(self, target_pose_in_robot_space=None):
@@ -129,6 +128,7 @@ class DirectlyPIDAlgorithm:
         if not success:
             return False
 
+        restart_motion = False
         # Set the safe height
         actual_pose_z = pose[2]
         # Determine the height to move to, either move to the safe height or stay at current height. Cannot move down.
@@ -139,7 +139,11 @@ class DirectlyPIDAlgorithm:
             pose[3] = target_pose_in_robot_space[3]
             pose[4] = target_pose_in_robot_space[4]
             pose[5] = target_pose_in_robot_space[5]
-        success = self.robot.dynamic_motion(pose, self.default_speed_ratio)
+
+        if self.robot.tracking_motion_enabled:
+            self.robot.pause_tracking()
+            restart_motion = True
+        success = self.robot.start_linear_move(pose, self.default_speed_ratio)
 
         # Transition to the next state if needed
         if (
@@ -148,6 +152,9 @@ class DirectlyPIDAlgorithm:
             and (actual_pose_z >= self.config["safe_height"])
         ):
             self.motion_sequence_state = self.motion_sequence_state.next()
+
+        if restart_motion:
+            self.robot.tracking_motion_enabled = True
 
         return success
 

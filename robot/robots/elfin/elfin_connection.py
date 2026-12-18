@@ -30,7 +30,6 @@ class ElfinConnection:
         """
         self.ip = ip
         self.use_new_api = use_new_api
-        self.servo_started = False
 
         self.connected = False
         self.socket = None
@@ -263,47 +262,6 @@ class ElfinConnection:
         success, _ = self._send_and_receive(command)
         return success
 
-    def start_servo(self, servo_time_ms=10, lookahead_time_ms=50):
-        cmd = (
-            "StartServo,"
-            + str(self.ROBOT_ID)
-            + ","
-            + str(servo_time_ms)
-            + ","
-            + str(lookahead_time_ms)
-        )
-        success, _ = self._send_and_receive(cmd)
-        self.servo_started = success
-        return success
-
-    def ensure_servo_started(self):
-        if not getattr(self, "servo_started", False):
-            return self.start_servo()
-        return True
-
-    def move_servo(self, target):
-        if self.use_new_api:
-            if not self.ensure_servo_started():
-                return False
-
-            ucs = [0] * 6
-            tcp = [0] * 6
-            request = (
-                "PushServoP,"
-                + str(self.ROBOT_ID)
-                + ","
-                + self.list_to_str(target)
-                + ","
-                + self.list_to_str(ucs)
-                + ","
-                + self.list_to_str(tcp)
-            )
-        else:
-            request = "MoveB," + str(self.ROBOT_ID) + "," + self.list_to_str(target)
-
-        success, _ = self._send_and_receive(request)
-        return success
-
     def read_force_sensor(self):
         """
         Reads the state of the force sensor.
@@ -315,7 +273,7 @@ class ElfinConnection:
             Fx, Fy, Fz are the forces in N, and
             Mx, My, Mz are the torques in Nm.
         """
-        request = "ReadForceSensorData"
+        request = f"ReadForceData,{self.ROBOT_ID}" if self.use_new_api else "ReadForceSensorData"
         success, params = self._send_and_receive(request)
 
         if success and params is not None:
@@ -411,7 +369,106 @@ class ElfinConnection:
 
         success, _ = self._send_and_receive(request, verbose=True)
         return success
-    
+
+    # Pose tracking / position-follow commands, Elfin v6 API
+
+    def set_pose_tracking_max_motion_limit(
+        self,
+        speed_ratio,
+        verbose=False,
+    ):
+        """
+        Sets the velocity for pose tracking / position-follow mode.
+        User speed_ratio to calculate linear velocity in mm/s and orientation velocity in degrees/s.
+        Maximum set to 1000mm/s and 360 degrees/s.
+
+        :return: True if successful, otherwise False.
+        """
+        #TODO: find a good place to set the maximum speed variables and not use hard-coded values
+        request = (
+            "SetPoseTrackingMaxMotionLimit,"
+            + str(self.ROBOT_ID)
+            + ","
+            + str(speed_ratio*1000)
+            + ","
+            + str(speed_ratio*360)
+        )
+
+        success, _ = self._send_and_receive(request, verbose=verbose)
+        return success
+
+    def set_pose_tracking_target_pos(self, target, verbose=False):
+        """
+        Sets the distance from the targer TCP pose for pose-tracking / position-follow mode.
+        For our use case all should be set to 0.
+        Target pose format follows the common robot Cartesian pose convention:
+            [x,  y,  z,  rx,  ry,  rz]
+
+        where x/y/z are in mm and rx/ry/rz are in degrees
+
+        :param target: [x,  y,  z,  rx,  ry,  rz]
+        :return: True if successful, otherwise False.
+        """
+        if len(target) != 6:
+            raise ValueError("Target must be [x,  y,  z,  rx,  ry,  rz]")
+
+        request = (
+            "SetPoseTrackingTargetPos,"
+            + str(self.ROBOT_ID)
+            + ","
+            + self.list_to_str(target)
+        )
+
+        success, _ = self._send_and_receive(request, verbose=verbose)
+        return success
+
+    def set_update_tracking_pose(self, target, verbose=False):
+        """
+        Sets the target TCP pose for pose-tracking / position-follow mode relative to the TCP (displacement_to_target).
+
+        Updated target pose format follows the common robot Cartesian pose convention:
+            [x,  y,  z,  rx,  ry,  rz]
+
+        where x/y/z are in mm and rx/ry/rz are in degrees.
+
+        :param target: [x,  y,  z,  rx,  ry,  rz]
+        :return: True if successful, otherwise False.
+        """
+        if len(target) != 6:
+            raise ValueError("Target must be [x,  y,  z,  rx,  ry,  rz]")
+
+        request = (
+            "SetUpdateTrackingPose,"
+            + str(self.ROBOT_ID)
+            + ","
+            + self.list_to_str(target)
+        )
+
+        success, _ = self._send_and_receive(request, verbose=verbose)
+        return success
+
+    def set_pose_tracking_state(self, enabled, verbose=False):
+        """
+        Enables or disables pose-tracking / position-follow mode.
+
+        Assumed command format:
+            SetPoseTrackingState,nRbtID,nState,
+
+        :param enabled: True/1 to enable, False/0 to disable.
+        :return: True if successful, otherwise False.
+        """
+        state = 1 if enabled else 0
+
+        request = (
+            "SetPoseTrackingState,"
+            + str(self.ROBOT_ID)
+            + ","
+            + str(state)
+        )
+
+        success, _ = self._send_and_receive(request, verbose=verbose)
+        return success
+
     def power_on_robot(self):
         request = "GrpPowerOn," + str(self.ROBOT_ID)
         success, _ = self._send_and_receive(request, verbose=True)

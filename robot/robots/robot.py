@@ -8,6 +8,9 @@ class Robot(ABC):
     This class defines the methods for interacting with a robot.
     """
 
+    # Minimum delay in seconds between PID motion updates.
+    dynamic_motion_interval = 0.2
+
     @abstractmethod
     def __init__(self, ip, config):
         """
@@ -134,6 +137,18 @@ class Robot(ABC):
         :param speed_ratio: The speed of the movement (as a proportion of the maximum speed; 0-1).
         """
         pass
+
+    def tune_motion(self, target_pose, displacement, speed_ratio):
+        """Apply a PID correction using the driver's target representation."""
+        return self.dynamic_motion(target_pose, speed_ratio)
+
+    def pause_tracking(self):
+        """Pause ongoing target tracking when the driver uses a tracking mode."""
+        return True
+
+    def start_linear_move(self, target, speed_ratio):
+        """Send the target for a discrete linear move."""
+        return self.dynamic_motion(target, speed_ratio)
 
     @abstractmethod
     def stop_robot(self):

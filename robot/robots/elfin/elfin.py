@@ -12,12 +12,16 @@ class Elfin(Robot):
     The class for communicating with Elfin robot.
     """
 
+    # Allow new targets on every PID cycle.
+    dynamic_motion_interval = 0.0
+
     def __init__(self, ip, use_new_api=False):
         self.use_new_api = use_new_api
         self.connection = ElfinConnection(
             ip=ip,
             use_new_api=use_new_api,
         )
+        self.tracking_motion_enabled = False
         self._last_dynamic_target = None
 
         # Smoothing and per-update step limits for new API servo updates.
@@ -54,7 +58,13 @@ class Elfin(Robot):
 
     # Connection
     def connect(self):
-        return self.connection.connect()
+        was_tracking = self.tracking_motion_enabled and not self.connection.connected
+        if not self.connection.connect():
+            return False
+        if was_tracking and not self.stop_robot():
+            self.connection.disconnect()
+            return False
+        return True
 
     def disconnect(self):
         return self.connection.disconnect()
@@ -86,7 +96,14 @@ class Elfin(Robot):
         return self.connection.read_force_sensor()
 
     # Movement
+    def start_linear_move(self, target, speed_ratio):
+        if self.use_new_api:
+            return self.move_linear(target, speed_ratio)
+        return super().start_linear_move(target, speed_ratio)
+
     def move_linear(self, target, speed_ratio):
+        if not self.pause_tracking():
+            return False
         self._last_dynamic_target = None
         success = self.connection.set_speed_ratio(speed_ratio)
         if not success:
@@ -114,7 +131,34 @@ class Elfin(Robot):
         # Using MoveB in old API
         return self.connection.move_linear(target)
 
+    def tune_motion(self, target_pose, displacement, speed_ratio):
+        if not self.use_new_api:
+            return super().tune_motion(target_pose, displacement, speed_ratio)
+
+        if not self.tracking_motion_enabled:
+            if not self.connection.set_pose_tracking_max_motion_limit(speed_ratio):
+                return False
+            if not self.connection.set_pose_tracking_target_pos([0] * 6):
+                return False
+            # The tracking state is uncertain if the enable acknowledgement is lost.
+            self.tracking_motion_enabled = True
+            if not self.connection.set_pose_tracking_state(True):
+                return False
+
+        if not self.connection.set_pose_tracking_max_motion_limit(speed_ratio):
+            return False
+        return self.connection.set_update_tracking_pose(displacement)
+
+    def pause_tracking(self):
+        if self.tracking_motion_enabled:
+            if not self.connection.set_pose_tracking_state(False):
+                return False
+            self.tracking_motion_enabled = False
+        return True
+
     def move_circular(self, start_position, waypoint, target, speed_ratio):
+        if not self.pause_tracking():
+            return False
         success = self.connection.set_speed_ratio(speed_ratio)
         if not success:
             return False
@@ -130,15 +174,19 @@ class Elfin(Robot):
         return self.connection.move_circular(start_position, waypoint, target)
 
     def stop_robot(self):
+        was_tracking = self.tracking_motion_enabled
+        tracking_paused = self.pause_tracking()
+        if was_tracking:
+            sleep(0.05)
+
         success = self.connection.stop_robot()
         self._last_dynamic_target = None
-
-        # After the stop command, it takes some milliseconds for the robot to stop. Wait for that time.
         sleep(0.05)
-
-        return success
+        return success and tracking_paused
 
     def enable_free_drive(self):
+        if not self.pause_tracking():
+            return False
         success = self.connection.enable_assistive_robot()
         return success
 
@@ -152,7 +200,11 @@ class Elfin(Robot):
         self.disconnect()
 
     def clean_errors(self):
-        self.connection.stop_robot()
+        if self.tracking_motion_enabled:
+            if not self.stop_robot():
+                return False
+        else:
+            self.connection.stop_robot()
         sleep(0.5)
         self.connection.clean_errors()
         sleep(1)

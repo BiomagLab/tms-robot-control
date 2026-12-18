@@ -28,6 +28,8 @@ class Dobot(Robot):
     The class for communicating with Dobot robot.
     """
 
+    # Allow a new servo target on every PID cycle.
+    dynamic_motion_interval = 0.0
     TOOL_ID = 0
     TIMEOUT_START_MOTION = 1
     TIMEOUT_MOTION = 15

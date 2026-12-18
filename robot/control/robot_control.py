@@ -596,14 +596,7 @@ class RobotControl:
             pressure_feedback = (
                 self.get_pressure_sensor_values() if self.pressure_pid_active else None
             )
-            self.pid_group.update_translation(
-                translation,
-                pressure_feedback,
-                hold_z=(
-                    self.config["use_pressure_sensor"]
-                    and self._pressure_pid_done_for_current_target
-                ),
-            )
+            self.pid_group.update_translation(translation, pressure_feedback)
             self.pid_group.update_rotation(angles_as_deg)
             self.z_offset = translation[2]
 
@@ -1203,7 +1196,7 @@ class RobotControl:
         else:
             is_time_to_tune = False
 
-        # Pressure controls only Z. Keep tracking lateral and angular errors at the target.
+        # Keep tracking all axes as Z switches between pressure and position control.
         if (
             self.config["movement_algorithm"] == "directly_PID"
             and self.config["use_pressure_sensor"]

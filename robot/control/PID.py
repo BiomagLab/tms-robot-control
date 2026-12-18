@@ -42,14 +42,10 @@ class PIDControllerGroup:
             ImpedancePIDController(),  # rz
         ]
 
-    def update_translation(self, translations, force_feedback=None, hold_z=False):
+    def update_translation(self, translations, force_feedback=None):
         # Update x, y
         self.translation_pids[0].update(translations[0])
         self.translation_pids[1].update(translations[1])
-
-        if hold_z:
-            self.translation_pids[2].clear()
-            return
 
         # Update z with optional force feedback
         if force_feedback is not None:
